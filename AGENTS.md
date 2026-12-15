@@ -66,14 +66,17 @@ Use the following as configurable defaults:
 | Instruments | Spot |
 | Trading direction | Long-only |
 | Candle interval | 1 minute stored; 15m / 1h / 4h derived from 1m |
-| Historical data start | 2022-01-01 (fixed, not rolling) |
-| Decision frequency | Hourly |
-| Prediction horizon | 4 hours |
+| Historical data start | 2020-08-11 (SOL listing; fixed, not rolling) |
+| Research / hold-out split | Research and walk-forward: data through 2024-12-31. Final hold-out: 2025-01-01 onward, evaluated once. |
+| Decision frequency | Hourly (a decision does not imply a trade; trades are cost-gated) |
+| Prediction horizon (trading) | 24 hours, from a multi-horizon ensemble (1h, 4h, 24h) |
+| Short-horizon forecasts | 5, 15, 30, 60 minutes: live display/analysis only, never trade triggers |
+| Market benchmark index | S&P-style, volume-weighted index of the trading universe (see Section 11) |
 | Initial simulated capital | $10,000 |
 | Maximum allocation per asset | 30% |
 | Minimum stablecoin reserve | 10% |
 | Maximum drawdown circuit breaker | 15% |
-| Transaction fee assumption | 0.20% |
+| Transaction fee assumption | 0.40% (US-exchange level; 0.9% round trip incl. slippage) |
 | Slippage assumption | 0.05% |
 | Execution | Simulated market orders |
 
@@ -478,3 +481,66 @@ Once we agree on the plan, begin with Milestone 1: Market Data Foundation.
 **Do not implement future expansion features prematurely.**
 
 The goal is to establish a reliable research and paper-trading foundation that can eventually evolve into a sophisticated machine learning and reinforcement learning cryptocurrency portfolio management system.
+---
+
+# 11. Agreed Design Decisions (2026-12-15)
+
+These decisions were made after Milestone 1, based on exploratory analysis of 2022-2024 data
+only (2025+ was not examined). They refine the sections above.
+
+## Evidence behind the decisions
+
+- **Horizon vs cost:** median absolute move is 0.04% at 1m, 0.16% at 15m, 0.31% at 1h,
+  0.62% at 4h, 1.75% at 24h and 3.2% at 3d. With a 0.9% round trip (0.40% fee + 0.05%
+  slippage, each way), only horizons of about 24h or more have typical moves that exceed costs.
+- **Signals are small:** the strongest single features have a Spearman IC of about 0.05
+  (short-term reversal: 1h/4h/24h returns, RSI and price vs 24h average all have *negative* IC).
+  Momentum over 7 days showed no signal at these horizons. Noise level is about |IC| 0.02.
+- **Collinearity:** 23 candidate features form about 5 correlated groups (volatility,
+  short-term reversal, long trend, activity, relative strength); PCA needs 7 components for
+  80% of the variance.
+- **Non-stationary price levels:** in 2025-26 prices were outside their 2022-24 range 9-25% of
+  the time (BTC 17%, BNB 25%).
+
+## Decisions
+
+1. **Trading:** decide hourly with a 24h prediction horizon. Trade only when the expected
+   gain exceeds the cost, under turnover limits. A decision does not imply a trade.
+2. **Short-horizon forecasts (5/15/30/60 min):** built for a live chart of current price
+   plus each model's predictions (dashboard). They never trigger trades on their own.
+3. **Targets:** multi-horizon ensemble (1h, 4h, 24h models), trained on volatility-adjusted
+   forward returns. Smoothed (forward rolling-average) targets are an experiment only. Every
+   model is evaluated on real, tradeable forward returns. Targets are stored separately from
+   features and must only look forward from the decision time.
+4. **Features:** no dimension reduction. All features are kept; correlation reports are
+   produced; the linear baseline uses ridge regression to cope with collinearity.
+5. **Scale-free features only:** raw prices never enter a model. Use log returns, ratios to
+   moving averages, ranges and ATR divided by price, and volume relative to its own history.
+   This is enforced by tests.
+6. **Feature scaling:** build three interchangeable options and choose by walk-forward results:
+   (a) by model type (none for tree models; percentile clipping plus standardization fit on
+   each training window for linear models); (b) a rolling per-asset z-score (past data only);
+   (c) a cross-sectional rank across assets per timestamp. Any scaler with fitted parameters
+   is fit inside each training window only, never on the full dataset.
+7. **Additional features:**
+   - up/down semivariance and realized skew from 1m returns;
+   - order flow (taker-buy imbalance) and illiquidity (|return| per USDT traded);
+   - time of day and day of week;
+   - market context (index return and volatility, BTC's index weight);
+   - each coin's return relative to BTC and to the market index.
+8. **Market index (S&P-style, volume-weighted):** follow S&P mechanics with liquidity
+   weights:
+   - weights proportional to trailing 90-day USDT volume, measured before each rebalance
+     (point-in-time);
+   - quarterly rebalancing;
+   - a single-asset weight cap (about 35%);
+   - a divisor so the index level stays continuous across rebalances and constituent changes.
+
+   True float-adjusted market-cap weights were rejected for now: free sources lack the
+   history (CoinGecko free = last 365 days) or float data (CoinMetrics free has no SOL or
+   BNB, and its XRP supply includes escrow). The index is also a benchmark next to BTC
+   buy-and-hold and the equal-weight portfolio.
+9. **Costs:** 0.40% fee + 0.05% slippage per trade is the primary assumption (configurable).
+10. **Data split:** research and walk-forward on 2020-08-11 to 2024-12-31. Hold-out from
+    2025-01-01 is evaluated once, at the end. Anything selected after looking at hold-out
+    results invalidates it as a hold-out.

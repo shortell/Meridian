@@ -11,7 +11,7 @@ def test_repo_config_loads():
     settings = load_settings(REPO_ROOT / "config" / "settings.yaml")
     assert settings.ingestion.assets == ["BTC", "ETH", "SOL", "BNB", "XRP"]
     assert settings.ingestion.timeframes == ["1m"]
-    assert settings.ingestion.start == datetime(2022, 1, 1, tzinfo=UTC)
+    assert settings.ingestion.start == datetime(2020, 8, 11, tzinfo=UTC)
     assert settings.symbols[0] == "BTC/USDT"
     assert settings.exchange.url_overrides["public"].startswith("https://data-api.binance.vision")
     # Relative data_root resolves against the config file, not the working directory.

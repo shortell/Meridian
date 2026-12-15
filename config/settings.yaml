@@ -33,7 +33,8 @@ ingestion:
   timeframes: ["1m"]
   # Earliest candle to download (UTC). null = earliest the exchange has.
   # Fixed start (not rolling) so historical backtests stay reproducible.
-  start: 2022-01-01
+  # 2020-08-11 = SOL's Binance listing, so all five assets are present from the start.
+  start: 2020-08-11
   # A candle is treated as complete only this many seconds after its close.
   close_grace_seconds: 10
   # Re-fetch this many already-stored candles on each update to detect exchange revisions.

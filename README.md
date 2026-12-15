@@ -16,7 +16,7 @@ Prerequisites: [uv](https://docs.astral.sh/uv/) and Python 3.12 (uv can install 
 
 ```powershell
 uv sync                         # create .venv and install dependencies
-uv run meridian ingest          # download 1m history since 2022-01-01 for BTC, ETH, SOL, BNB, XRP (~1 h)
+uv run meridian ingest          # download 1m history since 2020-08-11 for BTC, ETH, SOL, BNB, XRP (~1.2 h)
 uv run meridian status          # what is stored, coverage %, how fresh it is
 uv run meridian validate        # data-quality report
 uv run meridian live            # keep collecting new candles (Ctrl+C to stop)
@@ -31,7 +31,8 @@ uv run meridian live            # keep collecting new candles (Ctrl+C to stop)
 | Quote currency | USDT (pairs `BTC/USDT`, `ETH/USDT`, ...) |
 | Authentication | None |
 | Stored interval | **1 minute** (15m, 1h, 4h, ... are derived from it; see *Other intervals*) |
-| History | Fixed start **2022-01-01** (all five assets were listed by then), growing forward |
+| History | Fixed start **2020-08-11** (SOL's listing, so all five assets are present), growing forward |
+| Research / hold-out | Research through 2024-12-31; **2025-01-01 onward is the final hold-out** (see `AGENTS.md` §11) |
 
 Why this source: Binance's main API (`api.binance.com`) returns HTTP 451 to US users, but
 the read-only mirror is reachable and provides deep, complete single-venue history for all
@@ -159,9 +160,9 @@ taker_buy_base_volume, taker_buy_quote_volume`. Raw data adds `fetched_at`. The 
 four columns are Binance-specific; other exchanges leave them NaN. Volume is in the base
 asset; `quote_volume` is in USDT.
 
-1m history since 2022-01-01 for the five assets is about 2.6 M rows per asset (about 13 M in
-total), about 1.3 GB on disk for raw and processed together. The first download took about
-47 minutes (about 13,000 requests); after that, updates fetch only new minutes.
+1m history since 2020-08-11 for the five assets is about 3.34 M rows per asset (about 16.7 M
+in total), about 1.7 GB on disk for raw and processed together. A full download from scratch
+takes roughly 1.2 hours (about 17,000 requests); after that, updates fetch only new minutes.
 
 ## Other intervals (15m, 1h, 4h, ...)
 
@@ -282,11 +283,11 @@ Integration tests download three hours of real 1m data for all five assets and c
   Coinbase means setting `exchange.id: coinbase`, removing `url_overrides`/`ccxt_options`,
   `quote_currency: USD` and a non-null `ingestion.start`. That shortens BNB/SOL/XRP history.
 - **USDT, not USD:** prices are USDT-denominated, so USDT/USD de-pegs are not modelled.
-- **Historical gaps:** since 2022-01-01 there is one gap: an 80-minute Binance outage on
-  2023-03-24 (12:40-13:59 UTC) that hit all pairs at once, so coverage is 99.997% per
-  asset. Older history (if `start` is moved earlier) has more and longer outages; the longest
-  was about 33 hours on 2018-02-08/09. Gaps appear as `gap` warnings (`meridian validate`) and
-  are never filled; the feature pipeline must handle them explicitly.
+- **Historical gaps:** since 2020-08-11 there are 10 gaps (about 24 hours in total), all
+  Binance outages that hit every pair at once. Nine are in 2020-21; the longest is about
+  4.7 hours (2021-04-25 04:01-08:44 UTC). Since 2022 the only gap is 80 minutes on 2023-03-24.
+  Coverage is 99.957% per asset. Gaps appear as `gap` warnings (`meridian validate`) and are
+  never filled; the feature pipeline must handle them explicitly.
 - **REST polling, not streaming:** live collection fetches each candle about 10 s after
   it closes. Tick and order-book streams are planned for Phase 2.
 - **Local clock:** "complete" is judged by this PC's clock. Keep Windows time sync enabled;
@@ -294,10 +295,10 @@ Integration tests download three hours of real 1m data for all five assets and c
 - **Windows file locks:** a file swap can fail while another program (e.g. Excel or a DuckDB
   CLI session) holds a Parquet file open. Writes retry briefly and then fail; the next run
   catches up.
-- **Five years of history:** starting at 2022-01-01 covers the 2022 bear market and the
-  years after, but not the 2018 crash or the 2020-21 bull market. To test against those
-  regimes, set an earlier `ingestion.start` (or pass `--start`); `ingest` extends history
-  backwards without touching what is already stored.
+- **History starts 2020-08-11:** this covers the 2020-21 bull market, the 2022 crash and
+  everything after, but not the 2018 crash. Binance has older data for BTC, ETH, BNB and XRP.
+  To include it, set an earlier `ingestion.start` (or pass `--start`); `ingest` extends
+  history backwards without touching what is already stored.
 - **Timeframes** must evenly divide one day (1m ... 1d). Weekly/monthly candles are not supported.
 
 ## Roadmap
