@@ -1,4 +1,4 @@
-﻿"""Command-line interface: ``uv run meridian <command>``.
+"""Command-line interface: ``uv run meridian <command>``.
 
 Commands:
     ingest    download history / bring stored data up to date (restartable, idempotent)

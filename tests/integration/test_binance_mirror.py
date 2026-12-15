@@ -5,6 +5,7 @@ Run with:  uv run pytest -m integration
 
 import time
 
+import numpy as np
 import pytest
 
 from meridian.catalog import connect
@@ -13,6 +14,7 @@ from meridian.ingestion.ccxt_source import CcxtSource
 from meridian.ingestion.collection_log import CollectionLog
 from meridian.ingestion.live import LiveCollector
 from meridian.ingestion.locks import FileLock
+from meridian.ingestion.resample import load_candles
 from meridian.ingestion.schema import ms_to_timestamp, timeframe_to_ms, timestamps_to_ms
 from meridian.ingestion.store import OhlcvStore
 from meridian.ingestion.sync import run_ingest
@@ -21,8 +23,9 @@ from tests.conftest import REPO_ROOT
 
 pytestmark = pytest.mark.integration
 
-TF = "15m"
+TF = "1m"
 TF_MS = timeframe_to_ms(TF)
+WINDOW_MS = 3 * 3_600_000  # 3 hours of 1m candles = 180 rows -> 2 pages of 100
 
 
 @pytest.fixture
@@ -47,7 +50,7 @@ def test_download_query_and_rerun(settings):
     now_ms = int(time.time() * 1000)
     grace_ms = settings.ingestion.close_grace_seconds * 1000
     kwargs = dict(symbols=settings.symbols, timeframes=[TF], now_ms=now_ms,
-                  start=ms_to_timestamp(now_ms - 2 * 86_400_000), page_limit=100,
+                  start=ms_to_timestamp(now_ms - WINDOW_MS), page_limit=100,
                   grace_ms=grace_ms)
 
     report = run_ingest(source, raw, processed, **kwargs)
@@ -57,7 +60,7 @@ def test_download_query_and_rerun(settings):
     for symbol in settings.symbols:
         stored = raw.read(TF, symbol)
         ts = timestamps_to_ms(stored["timestamp"])
-        assert 180 <= len(stored) <= 193, symbol
+        assert 170 <= len(stored) <= 181, symbol
         assert (ts % TF_MS == 0).all()
         assert (ts + TF_MS + grace_ms <= now_ms).all()      # no incomplete candles
         assert stored["trade_count"].notna().all()          # Binance extras captured
@@ -72,6 +75,27 @@ def test_download_query_and_rerun(settings):
     again = run_ingest(source, raw, processed, **kwargs)      # idempotent re-run
     assert again.ok
     assert sum(r.inserted + r.updated for r in again.results) == 0
+
+
+def test_resampled_1m_matches_native_exchange_bars(settings):
+    """Derived 15m/1h bars must equal Binance's own 15m/1h candles."""
+    raw, _ = _stores(settings)
+    source = CcxtSource(settings.exchange, settings.retry)
+    now_ms = int(time.time() * 1000)
+    start_ms = (now_ms - 6 * 3_600_000) // 3_600_000 * 3_600_000
+    run_ingest(source, raw, None, symbols=["BTC/USDT"], timeframes=["1m"], now_ms=now_ms,
+               start=ms_to_timestamp(start_ms), page_limit=1000)
+
+    for tf in ("15m", "1h"):
+        derived = load_candles(raw, "BTC/USDT", tf, start=ms_to_timestamp(start_ms))
+        native = source.fetch_ohlcv("BTC/USDT", tf, start_ms, 1000)
+        native = native[native["timestamp"].isin(derived["timestamp"])].reset_index(drop=True)
+        assert len(derived) >= 5 and len(native) == len(derived), tf
+        assert derived["is_complete"].all()
+        for col in ("open", "high", "low", "close"):
+            assert (derived[col].to_numpy() == native[col].to_numpy()).all(), (tf, col)
+        for col in ("volume", "quote_volume", "trade_count"):
+            np.testing.assert_allclose(derived[col], native[col], rtol=1e-9, err_msg=f"{tf} {col}")
 
 
 def test_live_catch_up_cycle(settings):

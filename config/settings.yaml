@@ -27,10 +27,13 @@ retry:
 
 ingestion:
   assets: [BTC, ETH, SOL, BNB, XRP]
-  # Candle intervals to collect. Each must evenly divide one day (1m, 5m, 15m, 1h, 4h, 1d, ...).
-  timeframes: ["15m"]
+  # Candle intervals to download. Each must evenly divide one day (1m, 5m, 15m, 1h, 4h, 1d, ...).
+  # Only 1m is stored; 15m/1h/4h/... are derived from it with meridian.ingestion.resample, so
+  # every interval comes from one source of truth.
+  timeframes: ["1m"]
   # Earliest candle to download (UTC). null = earliest the exchange has.
-  start: null
+  # Fixed start (not rolling) so historical backtests stay reproducible.
+  start: 2022-01-01
   # A candle is treated as complete only this many seconds after its close.
   close_grace_seconds: 10
   # Re-fetch this many already-stored candles on each update to detect exchange revisions.

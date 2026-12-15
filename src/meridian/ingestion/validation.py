@@ -1,4 +1,4 @@
-﻿"""Candle data-quality checks.
+"""Candle data-quality checks.
 
 Row-level checks (severity ``error``) identify candles that must not be used downstream;
 :func:`invalid_row_mask` combines them and the processing step drops those rows.

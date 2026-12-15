@@ -1,4 +1,4 @@
-﻿# Meridian
+# Meridian
 
 A modular cryptocurrency portfolio research and **paper-trading** system. The project
 specification and roadmap live in [`AGENTS.md`](AGENTS.md).
@@ -16,7 +16,7 @@ Prerequisites: [uv](https://docs.astral.sh/uv/) and Python 3.12 (uv can install 
 
 ```powershell
 uv sync                         # create .venv and install dependencies
-uv run meridian ingest          # download full 15m history for BTC, ETH, SOL, BNB, XRP (~5-10 min)
+uv run meridian ingest          # download 1m history since 2022-01-01 for BTC, ETH, SOL, BNB, XRP (~1 h)
 uv run meridian status          # what is stored, coverage %, how fresh it is
 uv run meridian validate        # data-quality report
 uv run meridian live            # keep collecting new candles (Ctrl+C to stop)
@@ -30,11 +30,12 @@ uv run meridian live            # keep collecting new candles (Ctrl+C to stop)
 | Endpoint | `https://data-api.binance.vision` (Binance's official public, market-data-only mirror) |
 | Quote currency | USDT (pairs `BTC/USDT`, `ETH/USDT`, ...) |
 | Authentication | None |
-| History (15m) | BTC/ETH from 2017-08, BNB 2017-11, XRP 2018-05, SOL 2020-08 |
+| Stored interval | **1 minute** (15m, 1h, 4h, ... are derived from it; see *Other intervals*) |
+| History | Fixed start **2022-01-01** (all five assets were listed by then), growing forward |
 
 Why this source: Binance's main API (`api.binance.com`) returns HTTP 451 to US users, but
-the read-only mirror is reachable and provides the deepest, longest, single-venue history
-for all five assets. On Coinbase, BNB-USD only starts in Oct 2025 and is thinly traded.
+the read-only mirror is reachable and provides deep, complete single-venue history for all
+five assets (available back to 2017-2020 if the start date is ever moved earlier). On Coinbase, BNB-USD only starts in Oct 2025 and is thinly traded.
 Kraken's API only serves the last 720 candles. The exchange is a setting, so switching to
 another CCXT exchange is a config change (see *Known limitations*).
 
@@ -45,11 +46,11 @@ and `--log-level`.
 
 | Command | Purpose |
 |---|---|
-| `meridian ingest [--assets BTC ETH] [--timeframes 15m 1h] [--start 2021-01-01] [--no-process]` | Download history or bring the store up to date. It is restartable and idempotent, so you can run it any time. `--start` earlier than the stored data extends history backwards. |
-| `meridian live [--max-cycles N]` | Runs continuously. It wakes 10 s after every candle close and syncs new candles. Its first cycle catches up on anything missed while it was stopped. |
+| `meridian ingest [--assets BTC ETH] [--timeframes 1m] [--start 2021-01-01] [--no-process]` | Download history or bring the store up to date. It is restartable and idempotent, so you can run it any time. `--start` earlier than the stored data extends history backwards. |
+| `meridian live [--max-cycles N]` | Runs continuously. It wakes 10 s after every candle close (every minute for 1m, i.e. 5 small requests a minute) and syncs new candles. Its first cycle catches up on anything missed while it was stopped. |
 | `meridian process` | Rebuilds the processed layer from raw data. Normally automatic; use it after changing validation rules. |
 | `meridian validate [--show N]` | Checks all raw data, prints a summary and saves `data/meta/validation_issues.parquet`. |
-| `meridian status` | Candles, first/last timestamp, coverage % and lag per series. `lag_min` is measured from the last candle's *open* time, so 15-30 min is normal for 15m candles. |
+| `meridian status` | Candles, first/last timestamp, coverage % and lag per series. `lag_min` is measured from the last candle's *open* time, so 1-2 min is normal for 1m candles. |
 | `meridian query "SQL"` | Runs SQL against the DuckDB views (see below). |
 
 ### Running the live collector
@@ -77,10 +78,10 @@ used. `.env` is already gitignored for when future milestones need keys.
 ## How it works
 
 ```
-CCXT source â”€â”€â–º sync (paging, complete candles only) â”€â”€â–º RAW Parquet â”€â”€â–º process (drop invalid rows) â”€â”€â–º PROCESSED Parquet
-   â”‚ retries + backoff                                       â”‚                                              â”‚
-   â”‚ rate limiting                                           â””â”€â”€ conflicts / errors â”€â”€â–º collection_log.jsonl â”‚
-   â”” read-only, no credentials                                                                              â–¼
+CCXT source ──► sync (paging, complete candles only) ──► RAW Parquet ──► process (drop invalid rows) ──► PROCESSED Parquet
+   │ retries + backoff                                       │                                              │
+   │ rate limiting                                           └── conflicts / errors ──► collection_log.jsonl │
+   └ read-only, no credentials                                                                              ▼
                                                                                               DuckDB views (in-memory)
 ```
 
@@ -97,6 +98,7 @@ Source layout (`src/meridian/`):
 | `ingestion/sync.py` | Backfill and incremental update (shared by `ingest` and `live`) |
 | `ingestion/validation.py` | Data-quality checks and gap detection |
 | `ingestion/process.py` | Raw to processed layer |
+| `ingestion/resample.py` | Derive 15m/1h/4h bars from 1m, flagging missing minutes |
 | `ingestion/live.py` | Candle-boundary scheduler for continuous collection |
 | `ingestion/locks.py` | OS-level single-writer lock (auto-released if the process dies) |
 | `ingestion/collection_log.py` | Append-only JSON Lines audit log |
@@ -143,13 +145,13 @@ Source layout (`src/meridian/`):
 
 ```
 data/
-â”œâ”€â”€ raw/ohlcv/exchange=binance/timeframe=15m/symbol=BTC-USDT/month=2024-01/part.parquet
-â”œâ”€â”€ processed/ohlcv/...            same layout, validated candles, no fetch metadata
-â””â”€â”€ meta/
-    â”œâ”€â”€ collection_log.jsonl       audit log: runs, per-series results, conflicts, errors
-    â”œâ”€â”€ validation_issues.parquet  latest `meridian validate` report
-    â”œâ”€â”€ collector.lock             single-writer lock
-    â””â”€â”€ logs/<command>.log         rotating text logs (UTC)
+├── raw/ohlcv/exchange=binance/timeframe=1m/symbol=BTC-USDT/month=2024-01/part.parquet
+├── processed/ohlcv/...            same layout, validated candles, no fetch metadata
+└── meta/
+    ├── collection_log.jsonl       audit log: runs, per-series results, conflicts, errors
+    ├── validation_issues.parquet  latest `meridian validate` report
+    ├── collector.lock             single-writer lock
+    └── logs/<command>.log         rotating text logs (UTC)
 ```
 
 Columns: `timestamp, open, high, low, close, volume, quote_volume, trade_count,
@@ -157,8 +159,41 @@ taker_buy_base_volume, taker_buy_quote_volume`. Raw data adds `fetched_at`. The 
 four columns are Binance-specific; other exchanges leave them NaN. Volume is in the base
 asset; `quote_volume` is in USDT.
 
-Full 15m history for the five assets is about 1.5 M rows per layer, about 170 MB on disk for
-raw and processed together. The first download takes about 6 minutes (about 1,500 requests).
+1m history since 2022-01-01 for the five assets is about 2.6 M rows per asset (about 13 M in
+total), about 1.3 GB on disk for raw and processed together. The first download took about
+47 minutes (about 13,000 requests); after that, updates fetch only new minutes.
+
+## Other intervals (15m, 1h, 4h, ...)
+
+Only 1m candles are stored. Higher intervals are built from them on demand, so every
+interval comes from one source of truth and they can never disagree. An integration test
+confirms that derived 15m and 1h bars exactly match Binance's own 15m/1h candles.
+
+```python
+from meridian.config import load_settings
+from meridian.ingestion.resample import load_candles
+from meridian.ingestion.store import OhlcvStore
+
+settings = load_settings()
+store = OhlcvStore.processed(settings.paths.processed_dir, settings.exchange.id)
+bars = load_candles(store, "BTC/USDT", "1h", start="2025-01-01", end="2025-02-01")
+```
+
+Derived bars have the usual candle columns plus three quality columns:
+
+| Column | Meaning |
+|---|---|
+| `source_candles` | 1m candles that went into the bar (60 for a full 1h bar) |
+| `missing_candles` | expected minus actual. Non-zero during exchange outages or a mid-bar listing. |
+| `is_complete` | `missing_candles == 0` |
+
+A bar that is **still forming** is never returned: it only appears once all of its minutes
+have closed. Bars with missing minutes are kept and flagged, never filled. Downstream code
+decides whether to use them.
+
+A bar with **no** minutes at all, for example the 13:00 hour during the 2023-03-24 outage,
+is absent rather than present with empty values. Code that needs a regular time grid must
+treat a missing timestamp as a gap.
 
 ## Querying with DuckDB
 
@@ -182,7 +217,7 @@ con = connect(load_settings().paths.data_root)
 df = con.sql("""
     SELECT time_bucket(INTERVAL 1 HOUR, timestamp) AS hour, asset, last(close ORDER BY timestamp) AS close
     FROM ohlcv
-    WHERE asset IN ('BTC', 'ETH') AND timeframe = '15m'
+    WHERE asset IN ('BTC', 'ETH') AND timeframe = '1m'
       AND timestamp >= now() - INTERVAL 30 DAY
     GROUP BY ALL ORDER BY hour, asset
 """).df()
@@ -191,11 +226,13 @@ df = con.sql("""
 More examples:
 
 ```sql
--- Daily OHLCV resampled from 15m candles
+-- Quick daily OHLCV for ad-hoc exploration (for research code prefer load_candles,
+-- which also flags bars with missing minutes)
 SELECT asset, date_trunc('day', timestamp) AS day,
        first(open ORDER BY timestamp) AS open, max(high) AS high,
-       min(low) AS low, last(close ORDER BY timestamp) AS close, sum(volume) AS volume
-FROM ohlcv WHERE timeframe = '15m' GROUP BY ALL ORDER BY asset, day;
+       min(low) AS low, last(close ORDER BY timestamp) AS close, sum(volume) AS volume,
+       count(*) AS minutes
+FROM ohlcv WHERE timeframe = '1m' GROUP BY ALL ORDER BY asset, day;
 
 -- Largest data gaps found by the last `meridian validate`
 SELECT symbol, timestamp, end_timestamp, count FROM validation_issues
@@ -227,12 +264,14 @@ Unit tests cover:
 - backward history extension and revision auditing;
 - per-series failure isolation;
 - live scheduling, failure recovery and lock contention;
-- retry/backoff, DuckDB views and the CLI.
+- retry/backoff, DuckDB views and the CLI;
+- resampling: aggregation rules, flagging missing minutes, dropping forming bars and UTC alignment.
 
-Integration tests download two days of real data for all five assets and check:
+Integration tests download three hours of real 1m data for all five assets and check:
 
 - pagination, alignment, completeness and Binance extra fields;
 - no validation errors, DuckDB views and idempotent re-runs;
+- derived 15m/1h bars exactly match Binance's native 15m/1h candles;
 - one real live catch-up cycle.
 
 ## Known limitations
@@ -243,10 +282,11 @@ Integration tests download two days of real data for all five assets and check:
   Coinbase means setting `exchange.id: coinbase`, removing `url_overrides`/`ccxt_options`,
   `quote_currency: USD` and a non-null `ingestion.start`. That shortens BNB/SOL/XRP history.
 - **USDT, not USD:** prices are USDT-denominated, so USDT/USD de-pegs are not modelled.
-- **Historical gaps:** Binance had maintenance outages that hit all pairs at once. The longest
-  was 2018-02-08/09, about 33 hours. Every gap of 2 hours or more falls between 2017 and 2021.
-  Coverage is 99.8-99.96% per asset. Gaps appear as `gap` warnings (`meridian validate`) and
-  are not filled; the feature pipeline must handle them explicitly.
+- **Historical gaps:** since 2022-01-01 there is one gap: an 80-minute Binance outage on
+  2023-03-24 (12:40-13:59 UTC) that hit all pairs at once, so coverage is 99.997% per
+  asset. Older history (if `start` is moved earlier) has more and longer outages; the longest
+  was about 33 hours on 2018-02-08/09. Gaps appear as `gap` warnings (`meridian validate`) and
+  are never filled; the feature pipeline must handle them explicitly.
 - **REST polling, not streaming:** live collection fetches each candle about 10 s after
   it closes. Tick and order-book streams are planned for Phase 2.
 - **Local clock:** "complete" is judged by this PC's clock. Keep Windows time sync enabled;
@@ -254,8 +294,10 @@ Integration tests download two days of real data for all five assets and check:
 - **Windows file locks:** a file swap can fail while another program (e.g. Excel or a DuckDB
   CLI session) holds a Parquet file open. Writes retry briefly and then fail; the next run
   catches up.
-- **Earliest-history default:** `start: null` means "from the exchange's first candle".
-  Binance supports this, but other exchanges may need an explicit `start`.
+- **Five years of history:** starting at 2022-01-01 covers the 2022 bear market and the
+  years after, but not the 2018 crash or the 2020-21 bull market. To test against those
+  regimes, set an earlier `ingestion.start` (or pass `--start`); `ingest` extends history
+  backwards without touching what is already stored.
 - **Timeframes** must evenly divide one day (1m ... 1d). Weekly/monthly candles are not supported.
 
 ## Roadmap

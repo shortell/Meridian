@@ -65,7 +65,8 @@ Use the following as configurable defaults:
 | Trading universe | BTC, ETH, SOL, BNB, XRP |
 | Instruments | Spot |
 | Trading direction | Long-only |
-| Candle interval | 15 minutes |
+| Candle interval | 1 minute stored; 15m / 1h / 4h derived from 1m |
+| Historical data start | 2022-01-01 (fixed, not rolling) |
 | Decision frequency | Hourly |
 | Prediction horizon | 4 hours |
 | Initial simulated capital | $10,000 |
