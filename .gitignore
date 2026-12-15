@@ -221,3 +221,6 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Meridian runtime data (market data, metadata, logs) - never committed
+/data/

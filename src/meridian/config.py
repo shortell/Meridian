@@ -1,0 +1,154 @@
+"""Typed, validated settings loaded from YAML.
+
+Every tunable parameter lives in ``config/settings.yaml``; nothing is hardcoded in modules.
+Relative paths inside the YAML are resolved against the YAML file's own directory, so
+commands behave the same regardless of the current working directory.
+"""
+
+from __future__ import annotations
+
+import os
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+import yaml
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+from meridian.ingestion.schema import timeframe_to_ms, to_utc_timestamp
+
+CONFIG_ENV_VAR = "MERIDIAN_CONFIG"
+DEFAULT_CONFIG_PATH = Path("config") / "settings.yaml"
+
+
+class _Model(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+
+class ExchangeConfig(_Model):
+    id: str = "binance"
+    quote_currency: str = "USDT"
+    url_overrides: dict[str, str] = Field(default_factory=dict)
+    ccxt_options: dict[str, Any] = Field(default_factory=dict)
+    rate_limit_ms: int | None = Field(default=None, ge=0)
+    timeout_ms: int = Field(default=20_000, gt=0)
+    page_limit: int = Field(default=1000, gt=0, le=5000)
+
+
+class RetryConfig(_Model):
+    max_attempts: int = Field(default=6, ge=1)
+    base_delay_seconds: float = Field(default=1.0, ge=0)
+    max_delay_seconds: float = Field(default=60.0, ge=0)
+
+
+class IngestionConfig(_Model):
+    assets: list[str] = Field(min_length=1)
+    timeframes: list[str] = Field(default_factory=lambda: ["15m"], min_length=1)
+    start: datetime | None = None
+    close_grace_seconds: int = Field(default=10, ge=0)
+    overlap_candles: int = Field(default=1, ge=0)
+    flush_rows: int = Field(default=20_000, gt=0)
+
+    @field_validator("assets")
+    @classmethod
+    def _check_assets(cls, assets: list[str]) -> list[str]:
+        cleaned = [a.strip().upper() for a in assets]
+        if any(not a or "/" in a or "-" in a for a in cleaned):
+            raise ValueError("assets must be bare base symbols such as 'BTC'")
+        if len(set(cleaned)) != len(cleaned):
+            raise ValueError("assets must be unique")
+        return cleaned
+
+    @field_validator("timeframes")
+    @classmethod
+    def _check_timeframes(cls, timeframes: list[str]) -> list[str]:
+        for tf in timeframes:
+            timeframe_to_ms(tf)  # raises ValueError on bad input
+        if len(set(timeframes)) != len(timeframes):
+            raise ValueError("timeframes must be unique")
+        return timeframes
+
+    @field_validator("start", mode="before")
+    @classmethod
+    def _parse_start(cls, value: Any) -> Any:
+        if value is None or value == "":
+            return None
+        return to_utc_timestamp(value).to_pydatetime()
+
+
+class LiveConfig(_Model):
+    lock_timeout_seconds: float = Field(default=30.0, ge=0)
+
+
+class PathsConfig(_Model):
+    data_root: Path
+
+    @property
+    def raw_dir(self) -> Path:
+        return self.data_root / "raw"
+
+    @property
+    def processed_dir(self) -> Path:
+        return self.data_root / "processed"
+
+    @property
+    def meta_dir(self) -> Path:
+        return self.data_root / "meta"
+
+    @property
+    def log_dir(self) -> Path:
+        return self.meta_dir / "logs"
+
+    @property
+    def collection_log(self) -> Path:
+        return self.meta_dir / "collection_log.jsonl"
+
+    @property
+    def validation_report(self) -> Path:
+        return self.meta_dir / "validation_issues.parquet"
+
+    @property
+    def lock_file(self) -> Path:
+        return self.meta_dir / "collector.lock"
+
+
+class LoggingConfig(_Model):
+    level: str = "INFO"
+
+
+class Settings(_Model):
+    exchange: ExchangeConfig = Field(default_factory=ExchangeConfig)
+    retry: RetryConfig = Field(default_factory=RetryConfig)
+    ingestion: IngestionConfig
+    live: LiveConfig = Field(default_factory=LiveConfig)
+    paths: PathsConfig
+    logging: LoggingConfig = Field(default_factory=LoggingConfig)
+
+    def symbol_for(self, asset: str) -> str:
+        return f"{asset.upper()}/{self.exchange.quote_currency}"
+
+    @property
+    def symbols(self) -> list[str]:
+        return [self.symbol_for(a) for a in self.ingestion.assets]
+
+
+def resolve_config_path(path: str | Path | None = None) -> Path:
+    return Path(path or os.environ.get(CONFIG_ENV_VAR) or DEFAULT_CONFIG_PATH)
+
+
+def load_settings(path: str | Path | None = None) -> Settings:
+    """Load settings from ``path``, ``$MERIDIAN_CONFIG`` or ``config/settings.yaml``."""
+    config_path = resolve_config_path(path)
+    if not config_path.is_file():
+        raise FileNotFoundError(
+            f"Config file not found: {config_path.resolve()} "
+            f"(pass --config or set {CONFIG_ENV_VAR})"
+        )
+    raw = yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
+    paths = dict(raw.get("paths") or {})
+    data_root = Path(paths.get("data_root", "../data"))
+    if not data_root.is_absolute():
+        data_root = (config_path.resolve().parent / data_root).resolve()
+    paths["data_root"] = data_root
+    raw["paths"] = paths
+    return Settings.model_validate(raw)

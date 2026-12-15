@@ -1,0 +1,268 @@
+﻿"""Command-line interface: ``uv run meridian <command>``.
+
+Commands:
+    ingest    download history / bring stored data up to date (restartable, idempotent)
+    live      collect newly closed candles continuously
+    process   rebuild the processed layer from raw data
+    validate  run data-quality checks and save a report
+    status    show stored coverage per series
+    query     run a SQL query against the DuckDB views
+"""
+
+from __future__ import annotations
+
+import argparse
+import logging
+import sys
+import time
+from collections.abc import Sequence
+from dataclasses import dataclass
+
+import pandas as pd
+
+from meridian.catalog import connect
+from meridian.config import Settings, load_settings
+from meridian.ingestion.collection_log import CollectionLog
+from meridian.ingestion.locks import FileLock, LockTimeout
+from meridian.ingestion.process import process_series
+from meridian.ingestion.schema import timeframe_to_ms, to_utc_timestamp
+from meridian.ingestion.store import OhlcvStore, atomic_write_parquet
+from meridian.ingestion.validation import validate_store
+from meridian.logging_setup import configure_logging
+
+logger = logging.getLogger("meridian.cli")
+
+
+@dataclass
+class App:
+    settings: Settings
+    raw: OhlcvStore
+    processed: OhlcvStore
+    log: CollectionLog
+    lock: FileLock
+
+    @classmethod
+    def from_settings(cls, settings: Settings) -> App:
+        paths, exchange = settings.paths, settings.exchange.id
+        return cls(
+            settings=settings,
+            raw=OhlcvStore.raw(paths.raw_dir, exchange),
+            processed=OhlcvStore.processed(paths.processed_dir, exchange),
+            log=CollectionLog(paths.collection_log),
+            lock=FileLock(paths.lock_file),
+        )
+
+    def make_source(self):
+        from meridian.ingestion.ccxt_source import CcxtSource  # network client: import lazily
+
+        return CcxtSource(self.settings.exchange, self.settings.retry)
+
+    @property
+    def grace_ms(self) -> int:
+        return self.settings.ingestion.close_grace_seconds * 1000
+
+
+def _now_ms() -> int:
+    return int(time.time() * 1000)
+
+
+def _selected(app: App, args: argparse.Namespace) -> tuple[list[str], list[str]]:
+    assets = [a.upper() for a in (args.assets or app.settings.ingestion.assets)]
+    timeframes = list(args.timeframes or app.settings.ingestion.timeframes)
+    for tf in timeframes:
+        timeframe_to_ms(tf)
+    return [app.settings.symbol_for(a) for a in assets], timeframes
+
+
+def _fmt_ts(ts: pd.Timestamp | None) -> str:
+    return "-" if ts is None else ts.strftime("%Y-%m-%d %H:%M")
+
+
+# --------------------------------------------------------------------------- commands
+def cmd_ingest(app: App, args: argparse.Namespace) -> int:
+    from meridian.ingestion.sync import run_ingest
+
+    symbols, timeframes = _selected(app, args)
+    start = to_utc_timestamp(args.start) if args.start else app.settings.ingestion.start
+    ing = app.settings.ingestion
+    app.log.record("ingest_start", exchange=app.raw.exchange, symbols=symbols,
+                   timeframes=timeframes, start=start)
+    try:
+        with app.lock.hold(timeout=app.settings.live.lock_timeout_seconds):
+            report = run_ingest(
+                app.make_source(), app.raw, None if args.no_process else app.processed,
+                symbols=symbols, timeframes=timeframes, now_ms=_now_ms(), start=start,
+                page_limit=app.settings.exchange.page_limit, grace_ms=app.grace_ms,
+                overlap_candles=ing.overlap_candles, flush_rows=ing.flush_rows, log=app.log,
+            )
+    except LockTimeout as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+    print(f"\n{'series':<22}{'new':>9}{'revised':>9}{'first':>19}{'last':>19}")
+    for r in report.results:
+        print(f"{r.symbol + ' ' + r.timeframe:<22}{r.inserted:>9}{r.updated:>9}"
+              f"{_fmt_ts(r.first_timestamp):>19}{_fmt_ts(r.last_timestamp):>19}")
+    for err in report.errors:
+        print(f"FAILED {err['symbol']} {err['timeframe']}: {err['error']}", file=sys.stderr)
+    app.log.record("ingest_end", level="info" if report.ok else "error",
+                   inserted=report.inserted, errors=len(report.errors))
+    return 0 if report.ok else 1
+
+
+def cmd_live(app: App, args: argparse.Namespace) -> int:
+    from meridian.ingestion.live import LiveCollector
+
+    symbols, timeframes = _selected(app, args)
+    collector = LiveCollector(
+        app.settings, app.make_source(), raw=app.raw, processed=app.processed,
+        log=app.log, lock=app.lock, symbols=symbols, timeframes=timeframes,
+    )
+    try:
+        collector.run(max_cycles=args.max_cycles)
+    except KeyboardInterrupt:
+        print("\nStopped.")
+    return 0
+
+
+def cmd_process(app: App, args: argparse.Namespace) -> int:
+    try:
+        with app.lock.hold(timeout=app.settings.live.lock_timeout_seconds):
+            for tf, symbol in app.raw.list_series():
+                res = process_series(app.raw, app.processed, tf, symbol,
+                                     now_ms=_now_ms(), grace_ms=app.grace_ms)
+                print(f"{symbol} {tf}: {res.rows} rows, {res.dropped} dropped, "
+                      f"{res.months_written}/{res.months_checked} month file(s) rewritten")
+    except LockTimeout as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    return 0
+
+
+def cmd_validate(app: App, args: argparse.Namespace) -> int:
+    series = app.raw.list_series()
+    if not series:
+        print("No data stored yet. Run `meridian ingest` first.")
+        return 0
+    report = validate_store(app.raw, series, _now_ms(), app.grace_ms)
+    atomic_write_parquet(app.settings.paths.validation_report, report)
+    app.log.record("validate", issues=len(report),
+                   errors=int((report["severity"] == "error").sum()),
+                   gaps=int((report["issue_type"] == "gap").sum()))
+
+    print(f"Validated {len(series)} series -> {app.settings.paths.validation_report}\n")
+    if report.empty:
+        print("No issues found.")
+        return 0
+    summary = (report.groupby(["symbol", "timeframe", "issue_type", "severity"])
+               .agg(occurrences=("count", "size"), candles=("count", "sum")).reset_index())
+    print(summary.to_string(index=False))
+    if args.show:
+        print(f"\nLargest {args.show} issue(s):")
+        top = report.sort_values("count", ascending=False).head(args.show)
+        print(top[["symbol", "timeframe", "issue_type", "timestamp", "end_timestamp", "count"]]
+              .to_string(index=False))
+    return 0
+
+
+def cmd_status(app: App, args: argparse.Namespace) -> int:
+    con = connect(app.settings.paths.data_root)
+    df = con.sql("""
+        SELECT symbol, timeframe, count(*) AS candles,
+               min(timestamp) AS first, max(timestamp) AS last
+        FROM ohlcv GROUP BY ALL ORDER BY timeframe, symbol
+    """).df()
+    if df.empty:
+        print("No processed data yet. Run `meridian ingest` first.")
+        return 0
+    now = pd.Timestamp.now(tz="UTC")
+    df["expected"] = [
+        int((last - first) / pd.Timedelta(milliseconds=timeframe_to_ms(tf))) + 1
+        for first, last, tf in zip(df["first"], df["last"], df["timeframe"], strict=True)
+    ]
+    df["coverage_%"] = (100 * df["candles"] / df["expected"]).round(3)
+    df["lag_min"] = ((now - df["last"]).dt.total_seconds() / 60).round(1)
+    print(df.to_string(index=False))
+    print(f"\nData root: {app.settings.paths.data_root}")
+    return 0
+
+
+def cmd_query(app: App, args: argparse.Namespace) -> int:
+    import duckdb
+
+    con = connect(app.settings.paths.data_root)
+    try:
+        relation = con.sql(args.sql)
+    except duckdb.Error as exc:
+        print(f"SQL error: {exc}", file=sys.stderr)
+        return 2
+    if relation is not None:
+        relation.show(max_rows=args.max_rows, max_width=250)
+    return 0
+
+
+# ------------------------------------------------------------------------------ parser
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="meridian", description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--config", help="settings YAML (default: $MERIDIAN_CONFIG or "
+                                         "config/settings.yaml)")
+    parser.add_argument("--log-level", help="override logging level (DEBUG, INFO, ...)")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    def add_selection(p: argparse.ArgumentParser) -> None:
+        p.add_argument("--assets", nargs="+", metavar="ASSET",
+                       help="subset of assets, e.g. BTC ETH (default: config)")
+        p.add_argument("--timeframes", nargs="+", metavar="TF",
+                       help="subset of timeframes, e.g. 15m 1h (default: config)")
+
+    p = sub.add_parser("ingest", help="download history / update stored data")
+    add_selection(p)
+    p.add_argument("--start", help="earliest UTC date to hold, e.g. 2021-01-01 (overrides "
+                                   "config; extends history backwards if needed)")
+    p.add_argument("--no-process", action="store_true",
+                   help="only update the raw layer")
+    p.set_defaults(func=cmd_ingest)
+
+    p = sub.add_parser("live", help="collect newly closed candles continuously")
+    add_selection(p)
+    p.add_argument("--max-cycles", type=int, help="stop after N cycles (default: run forever)")
+    p.set_defaults(func=cmd_live)
+
+    p = sub.add_parser("process", help="rebuild processed data from raw data")
+    p.set_defaults(func=cmd_process)
+
+    p = sub.add_parser("validate", help="run data-quality checks on stored raw data")
+    p.add_argument("--show", type=int, default=10, help="list the N largest issues")
+    p.set_defaults(func=cmd_validate)
+
+    p = sub.add_parser("status", help="show stored coverage per series")
+    p.set_defaults(func=cmd_status)
+
+    p = sub.add_parser("query", help="run SQL against the DuckDB views")
+    p.add_argument("sql", help="e.g. \"SELECT * FROM ohlcv WHERE asset = 'BTC' LIMIT 5\"")
+    p.add_argument("--max-rows", type=int, default=40)
+    p.set_defaults(func=cmd_query)
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    try:
+        settings = load_settings(args.config)
+    except Exception as exc:
+        print(f"error: could not load settings: {exc}", file=sys.stderr)
+        return 2
+    level = args.log_level or settings.logging.level
+    log_dir = settings.paths.log_dir if args.command in ("ingest", "live", "process") else None
+    configure_logging(level, log_dir, name=args.command)
+    app = App.from_settings(settings)
+    try:
+        return args.func(app, args)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

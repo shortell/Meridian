@@ -1,0 +1,49 @@
+# Meridian settings.
+# Relative paths are resolved against the directory containing THIS file.
+# No API keys or accounts are required: all data comes from public endpoints.
+
+exchange:
+  # CCXT exchange id.
+  id: binance
+  quote_currency: USDT
+  # Binance's main API (api.binance.com) is geo-blocked in the US (HTTP 451).
+  # data-api.binance.vision is Binance's official public, market-data-only mirror.
+  url_overrides:
+    public: https://data-api.binance.vision/api/v3
+  # Passed straight to the CCXT exchange constructor.
+  ccxt_options:
+    fetchMarkets:
+      types: [spot]        # spot only: futures endpoints are geo-blocked and not needed
+  # null = CCXT's exchange-tuned, weight-aware throttle (recommended).
+  rate_limit_ms: null
+  timeout_ms: 20000
+  # Candles per request (Binance maximum is 1000).
+  page_limit: 1000
+
+retry:
+  max_attempts: 6
+  base_delay_seconds: 1.0
+  max_delay_seconds: 60.0
+
+ingestion:
+  assets: [BTC, ETH, SOL, BNB, XRP]
+  # Candle intervals to collect. Each must evenly divide one day (1m, 5m, 15m, 1h, 4h, 1d, ...).
+  timeframes: ["15m"]
+  # Earliest candle to download (UTC). null = earliest the exchange has.
+  start: null
+  # A candle is treated as complete only this many seconds after its close.
+  close_grace_seconds: 10
+  # Re-fetch this many already-stored candles on each update to detect exchange revisions.
+  overlap_candles: 1
+  # Rows buffered in memory before being written to Parquet during a download.
+  flush_rows: 20000
+
+live:
+  # How long a live cycle waits for another writer (e.g. a manual `meridian ingest`).
+  lock_timeout_seconds: 30
+
+paths:
+  data_root: ../data
+
+logging:
+  level: INFO
