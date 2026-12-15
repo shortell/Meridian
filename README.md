@@ -3,10 +3,11 @@
 A modular cryptocurrency portfolio research and **paper-trading** system. The project
 specification and roadmap live in [`AGENTS.md`](AGENTS.md).
 
-**Status: Milestone 2 - Feature Pipeline.** Meridian downloads, validates, stores and queries
-OHLCV candles, and builds a point-in-time feature table, forward-return targets and a
-volume-weighted market index. There is no strategy, model, portfolio or execution code yet,
-and the system never places orders.
+**Status: Milestone 3 - Baseline Strategies and Portfolio Rules.** Meridian downloads,
+validates and stores OHLCV candles, and builds point-in-time features, forward-return targets
+and a volume-weighted market index. Three baseline strategies turn features into desired
+weights; a portfolio manager applies the risk limits and plans trades with a reason for each.
+There is no backtester, broker or model yet, and the system never places orders.
 
 ---
 
@@ -23,6 +24,7 @@ uv run meridian validate        # data-quality report
 uv run meridian live            # keep collecting new candles (Ctrl+C to stop)
 uv run meridian features build  # features + targets + market index (~15 s)
 uv run meridian features report # correlation / PCA / IC diagnostics on research data
+uv run meridian decide --strategy momentum --at 2024-06-01T12:00 --holdings BTC=0.4
 ```
 
 ## Data source
@@ -59,6 +61,7 @@ and `--log-level`.
 | `meridian features build [--assets ...]` | Rebuilds the feature, target and market-index tables from stored 1m candles (full rebuild, about 15 s). |
 | `meridian features status` | Shows what the stored feature set contains: range, assets, features by group, targets, build commit. |
 | `meridian features report [--horizon 24h] [--start DATE] [--holdout]` | Correlated pairs, PCA and information coefficients per feature. Research period only unless `--holdout` is given (final evaluation only). |
+| `meridian decide [--strategy NAME] [--at TIME] [--holdings BTC=0.3 ...] [--json]` | Shows one decision at a past hour: desired, target and post-trade weights, each trade with its reason, skipped trades and estimated cost. Starts from all cash unless `--holdings` is given. `--json` prints the full audit record. |
 
 ### Running the live collector
 
@@ -278,6 +281,46 @@ options are provided for the model milestone:
 - The features fall into a few correlated clusters; PCA needs 13 components for 80% of the
   variance.
 
+## Strategies and portfolio rules (Milestone 3)
+
+**Strategies** (`src/meridian/strategies/`) see only the feature rows of one decision time,
+so they cannot use future data. Each returns the weights it wants *as if fully invested*;
+it knows nothing about cash reserves, caps or costs.
+
+| Strategy | Rule |
+|---|---|
+| `equal_weight` | 1/N of every listed asset. |
+| `momentum` | Ranks assets by `ret_7d` (configurable). Holds the top 3 at 1/3 each, but only those with a positive score; unfilled slots stay in cash. |
+| `volatility_adjusted` | Weights proportional to 1 / `vol_7d` (inverse volatility). |
+
+If a strategy cannot evaluate an asset (a required feature is blank, for example after an
+exchange outage), it reports the asset as *unknown*. The portfolio manager then holds that
+position unchanged rather than selling it. Momentum needs every score to rank, so one
+missing score freezes the whole book for that hour.
+
+**Portfolio manager** (`src/meridian/portfolio/manager.py`) is independent of the
+strategy. Each hour it:
+
+1. **Checks risk.** At a 15% drawdown from peak equity the circuit breaker sells
+   everything and stays in cash for 7 days. Trading then resumes with the peak reset to
+   current equity.
+2. **Sets targets.** Desired weights are scaled to the 90% investable budget (10% USDT
+   reserve) and capped at 30% per asset. Excess over a cap goes pro rata to the other
+   holdings, and to cash if they are all capped too.
+3. **Forces corrections.** Selling always happens for the circuit breaker, for an asset
+   that drifted above 32% (cap plus 2% tolerance), or when cash fell below 8%.
+4. **Filters discretionary trades:**
+   - Changes smaller than 2% of equity are skipped (a full exit is always allowed).
+   - When a model supplies expected returns, a buy needs an expected return above the
+     0.9% round-trip cost. The baselines supply none.
+   - Discretionary traded value is capped at 50% of equity per hour; trades are scaled
+     down together.
+   - Orders under 10 USDT are skipped.
+
+So a decision does not imply a trade. Every decision produces an audit record of inputs,
+targets, trades and skipped trades, each with a reason. All limits are in the `portfolio`,
+`costs` and `strategies` sections of `config/settings.yaml`.
+
 ## Querying with DuckDB
 
 Views: `ohlcv` (processed, use this for research), `raw_ohlcv`, `collection_log` and
@@ -354,7 +397,12 @@ Unit tests cover:
 - market index: weight capping, quarterly dates, level continuity across rebalances,
   point-in-time weights, missing bars and late listings;
 - hold-out guard and target purging, scalers (training-only fit, point-in-time rolling
-  z-score, cross-sectional rank) and the `features` CLI.
+  z-score, cross-sectional rank) and the `features` CLI;
+- strategies: each rule, missing-data handling, output validation, and decisions that do
+  not change when future rows change;
+- portfolio manager: reserve, caps and redistribution, the rebalance band, turnover
+  scaling, forced cap/reserve corrections, frozen assets, the cost gate, minimum order
+  value, and the circuit breaker (trip, cooldown, reset); plus the `decide` CLI.
 
 Integration tests download three hours of real 1m data for all five assets and check:
 
@@ -393,7 +441,7 @@ Integration tests download three hours of real 1m data for all five assets and c
 
 1. **Market data foundation** (done)
 2. **Feature pipeline** (done)
-3. Baseline strategies and portfolio constraints
+3. **Baseline strategies and portfolio constraints** (done)
 4. Backtesting engine, metrics and benchmarks
 5. Paper broker and live paper-trading loop
 6. Streamlit dashboard

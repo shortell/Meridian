@@ -8,6 +8,7 @@ Commands:
     status    show stored coverage per series
     query     run a SQL query against the DuckDB views
     features  build | status | report on the feature and target tables
+    decide    show one strategy decision (targets, trades, reasons) at a past time
 """
 
 from __future__ import annotations
@@ -270,6 +271,55 @@ def cmd_features_report(app: App, args: argparse.Namespace) -> int:
     return 0
 
 
+# ---------------------------------------------------------------------------- decide
+def cmd_decide(app: App, args: argparse.Namespace) -> int:
+    """Show one strategy decision (targets, trades, reasons) at a past decision time."""
+    import json
+
+    from meridian.features.build import load_features
+    from meridian.portfolio import PortfolioManager, PortfolioState
+    from meridian.strategies import build_strategy
+    from meridian.strategies.base import snapshot_at
+
+    settings = app.settings
+    try:
+        table = load_features(settings, include_holdout=args.holdout)
+    except FileNotFoundError as exc:
+        print(exc)
+        return 1
+    at = to_utc_timestamp(args.at).floor(settings.features.decision_interval) if args.at \
+        else table["time"].max()
+    if at not in set(table["time"]):
+        raise ValueError(f"no feature rows at {at} (research data ends "
+                         f"{table['time'].max()}; use --holdout for later times)")
+    holdings: dict[str, float] = {}
+    for item in args.holdings or []:
+        asset, _, weight = item.partition("=")
+        holdings[asset.upper()] = float(weight)
+    strategy = build_strategy(args.strategy, settings)
+    output = strategy.decide(snapshot_at(table, at))
+    state = PortfolioState(time=at, equity=settings.portfolio.initial_capital,
+                           weights=pd.Series(holdings, dtype="float64"))
+    decision = PortfolioManager(settings.portfolio, settings.costs).decide(
+        output, state, strategy.name)
+    if args.json:
+        print(json.dumps(decision.to_record(), indent=2))
+        return 0
+    frame = pd.DataFrame({"current": decision.current, "desired": decision.desired,
+                          "target": decision.target, "after": decision.post_weights})
+    print(f"{strategy.name} at {at:%Y-%m-%d %H:%M} UTC, equity {decision.equity:,.0f}, "
+          f"cash before {state.cash_weight:.1%} -> after {decision.post_cash_weight:.1%}")
+    print((frame * 100).round(2).fillna(0).to_string(), "\n(weights in %)")
+    for t in decision.trades:
+        print(f"  {t.side.upper():4} {t.asset:<4} {t.value:>9,.2f}  ({t.reason})")
+    for s in decision.skipped:
+        print(f"  skip {s.asset:<4} {s.delta_weight:+.2%}  ({s.reason})")
+    print(f"Turnover {decision.turnover:.1%}, estimated cost {decision.estimated_cost:,.2f}")
+    for key, note in decision.notes.items():
+        print(f"  {key}: {note}")
+    return 0
+
+
 # ------------------------------------------------------------------------------ parser
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="meridian", description=__doc__,
@@ -326,6 +376,17 @@ def build_parser() -> argparse.ArgumentParser:
     fp.add_argument("--holdout", action="store_true",
                     help="also use hold-out data (final evaluation only)")
     fp.set_defaults(func=cmd_features_report)
+
+    p = sub.add_parser("decide", help="show one strategy decision at a past time")
+    p.add_argument("--strategy", default="equal_weight",
+                   choices=("equal_weight", "momentum", "volatility_adjusted"))
+    p.add_argument("--at", help="decision time (UTC), e.g. 2024-06-01T12:00 "
+                                "(default: latest research row)")
+    p.add_argument("--holdings", nargs="+", metavar="ASSET=WEIGHT",
+                   help="current weights, e.g. BTC=0.3 ETH=0.2 (default: all cash)")
+    p.add_argument("--holdout", action="store_true", help="allow hold-out times")
+    p.add_argument("--json", action="store_true", help="print the full audit record")
+    p.set_defaults(func=cmd_decide)
     return parser
 
 

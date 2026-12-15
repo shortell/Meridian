@@ -15,7 +15,7 @@ from typing import Any, Literal
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from meridian.ingestion.schema import timeframe_to_ms, to_utc_timestamp
+from meridian.ingestion.schema import parse_duration, timeframe_to_ms, to_utc_timestamp
 
 CONFIG_ENV_VAR = "MERIDIAN_CONFIG"
 DEFAULT_CONFIG_PATH = Path("config") / "settings.yaml"
@@ -109,6 +109,65 @@ class FeaturesConfig(_Model):
         return to_utc_timestamp(value).to_pydatetime()
 
 
+class CostsConfig(_Model):
+    """Execution cost assumptions, charged on every trade (each way)."""
+
+    fee_rate: float = Field(default=0.004, ge=0, lt=0.1)
+    slippage_rate: float = Field(default=0.0005, ge=0, lt=0.1)
+
+    @property
+    def one_way(self) -> float:
+        return self.fee_rate + self.slippage_rate
+
+    @property
+    def round_trip(self) -> float:
+        return 2 * self.one_way
+
+
+class PortfolioConfig(_Model):
+    """Hard portfolio limits and rebalancing rules, independent of any strategy."""
+
+    initial_capital: float = Field(default=10_000.0, gt=0)
+    max_weight: float = Field(default=0.30, gt=0, le=1)
+    min_reserve: float = Field(default=0.10, ge=0, lt=1)
+    # Drift allowed above max_weight / below min_reserve before a forced correction.
+    limit_tolerance: float = Field(default=0.02, ge=0, lt=1)
+    # Discretionary trades smaller than this (absolute weight change) are skipped.
+    rebalance_band: float = Field(default=0.02, ge=0, lt=1)
+    # Cap on discretionary traded value per decision, as a fraction of equity (sum |dw|).
+    max_turnover: float = Field(default=0.5, gt=0, le=2)
+    min_trade_value: float = Field(default=10.0, ge=0)
+    # With expected returns, a buy needs expected return > multiplier x round-trip cost.
+    cost_gate_multiplier: float = Field(default=1.0, ge=0)
+    max_drawdown: float = Field(default=0.15, gt=0, lt=1)
+    breaker_cooldown: str = "7d"
+
+    @field_validator("breaker_cooldown")
+    @classmethod
+    def _check_cooldown(cls, value: str) -> str:
+        parse_duration(value)
+        return value
+
+    @property
+    def cooldown(self):
+        return parse_duration(self.breaker_cooldown)
+
+
+class MomentumConfig(_Model):
+    score_feature: str = "ret_7d"
+    top_k: int = Field(default=3, ge=1)
+    require_positive: bool = True     # absolute-momentum filter: hold cash otherwise
+
+
+class VolatilityConfig(_Model):
+    vol_feature: str = "vol_7d"
+
+
+class StrategiesConfig(_Model):
+    momentum: MomentumConfig = Field(default_factory=MomentumConfig)
+    volatility_adjusted: VolatilityConfig = Field(default_factory=VolatilityConfig)
+
+
 class LiveConfig(_Model):
     lock_timeout_seconds: float = Field(default=30.0, ge=0)
 
@@ -159,6 +218,9 @@ class Settings(_Model):
     ingestion: IngestionConfig
     live: LiveConfig = Field(default_factory=LiveConfig)
     features: FeaturesConfig = Field(default_factory=FeaturesConfig)
+    costs: CostsConfig = Field(default_factory=CostsConfig)
+    portfolio: PortfolioConfig = Field(default_factory=PortfolioConfig)
+    strategies: StrategiesConfig = Field(default_factory=StrategiesConfig)
     paths: PathsConfig
     logging: LoggingConfig = Field(default_factory=LoggingConfig)
 

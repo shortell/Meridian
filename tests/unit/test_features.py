@@ -228,3 +228,11 @@ def test_cli_features_build_status_report(tmp_path, capsys):
     assert cli.main([*args, "report", "--holdout"]) == 0
     assert "-> 2024-02-29" in capsys.readouterr().out
     assert cli.main([*args, "report", "--horizon", "7d"]) == 2
+    # Strategy decisions read the stored features (research rows only by default).
+    assert cli.main([*args[:-1], "decide", "--strategy", "momentum",
+                     "--at", "2024-02-15T06:00", "--holdings", "BTC=0.5"]) == 0
+    out = capsys.readouterr().out
+    assert "momentum at 2024-02-15 06:00 UTC" in out and "(cap_breach)" in out
+    assert cli.main([*args[:-1], "decide", "--at", "2024-02-25T06:00"]) == 2   # hold-out
+    assert cli.main([*args[:-1], "decide", "--json"]) == 0
+    assert '"strategy": "equal_weight"' in capsys.readouterr().out

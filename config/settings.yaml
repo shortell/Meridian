@@ -65,6 +65,30 @@ features:
     max_weight: 0.35         # single-asset cap (redistributed pro rata)
     base_level: 100
 
+costs:
+  fee_rate: 0.004            # 0.40% per trade (US-exchange level)
+  slippage_rate: 0.0005      # 0.05% per trade  -> 0.9% round trip
+
+portfolio:
+  initial_capital: 10000     # simulated USDT
+  max_weight: 0.30           # per asset
+  min_reserve: 0.10          # stablecoin (USDT) kept uninvested
+  limit_tolerance: 0.02      # drift allowed past a limit before a forced correction
+  rebalance_band: 0.02       # skip discretionary trades smaller than 2% of equity
+  max_turnover: 0.5          # discretionary traded value per decision, fraction of equity
+  min_trade_value: 10        # USDT; smaller orders are skipped
+  cost_gate_multiplier: 1.0  # models: buy only if expected return > 1.0 x round-trip cost
+  max_drawdown: 0.15         # circuit breaker: go to cash at a 15% drawdown from peak...
+  breaker_cooldown: 7d       # ...stay in cash this long, then restart with peak = equity
+
+strategies:
+  momentum:
+    score_feature: ret_7d    # any stored feature; higher = stronger momentum
+    top_k: 3                 # hold the k strongest assets, equally weighted
+    require_positive: true   # only assets with a positive score; otherwise cash
+  volatility_adjusted:
+    vol_feature: vol_7d      # weights proportional to 1 / this feature
+
 paths:
   data_root: ../data
 
