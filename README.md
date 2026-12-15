@@ -3,9 +3,10 @@
 A modular cryptocurrency portfolio research and **paper-trading** system. The project
 specification and roadmap live in [`AGENTS.md`](AGENTS.md).
 
-**Status: Milestone 1 - Market Data Foundation.** Meridian currently downloads, validates,
-stores and queries OHLCV candles. There is no strategy, model, portfolio or execution code
-yet, and the system never places orders.
+**Status: Milestone 2 - Feature Pipeline.** Meridian downloads, validates, stores and queries
+OHLCV candles, and builds a point-in-time feature table, forward-return targets and a
+volume-weighted market index. There is no strategy, model, portfolio or execution code yet,
+and the system never places orders.
 
 ---
 
@@ -20,6 +21,8 @@ uv run meridian ingest          # download 1m history since 2020-08-11 for BTC, 
 uv run meridian status          # what is stored, coverage %, how fresh it is
 uv run meridian validate        # data-quality report
 uv run meridian live            # keep collecting new candles (Ctrl+C to stop)
+uv run meridian features build  # features + targets + market index (~15 s)
+uv run meridian features report # correlation / PCA / IC diagnostics on research data
 ```
 
 ## Data source
@@ -53,6 +56,9 @@ and `--log-level`.
 | `meridian validate [--show N]` | Checks all raw data, prints a summary and saves `data/meta/validation_issues.parquet`. |
 | `meridian status` | Candles, first/last timestamp, coverage % and lag per series. `lag_min` is measured from the last candle's *open* time, so 1-2 min is normal for 1m candles. |
 | `meridian query "SQL"` | Runs SQL against the DuckDB views (see below). |
+| `meridian features build [--assets ...]` | Rebuilds the feature, target and market-index tables from stored 1m candles (full rebuild, about 15 s). |
+| `meridian features status` | Shows what the stored feature set contains: range, assets, features by group, targets, build commit. |
+| `meridian features report [--horizon 24h] [--start DATE] [--holdout]` | Correlated pairs, PCA and information coefficients per feature. Research period only unless `--holdout` is given (final evaluation only). |
 
 ### Running the live collector
 
@@ -153,6 +159,11 @@ data/
     ├── validation_issues.parquet  latest `meridian validate` report
     ├── collector.lock             single-writer lock
     └── logs/<command>.log         rotating text logs (UTC)
+└── features/1h/
+    ├── features.parquet           one row per (time, asset); time = decision time (bar close)
+    ├── targets.parquet            forward returns - FUTURE data, never a model input
+    ├── market_index.parquet       index level, divisor and constituent weights
+    └── manifest.json              config, data range, feature catalog, git commit
 ```
 
 Columns: `timestamp, open, high, low, close, volume, quote_volume, trade_count,
@@ -195,6 +206,77 @@ decides whether to use them.
 A bar with **no** minutes at all, for example the 13:00 hour during the 2023-03-24 outage,
 is absent rather than present with empty values. Code that needs a regular time grid must
 treat a missing timestamp as a gap.
+
+## Features (Milestone 2)
+
+`meridian features build` turns 1m candles into a table with one row per asset per hour.
+
+**Timing.** A row's `time` is the *decision time*: the close of the 1h bar it describes.
+Every value in that row uses only candles that had closed by then. The 1h bars are derived
+from 1m candles; a bar missing any minute counts as incomplete and is blanked (NaN), never
+filled. Rolling windows need every bar present, so one missing minute blanks the 24h
+features for 25 hours and the 7d ones for 7 days. Before a coin lists there are no rows.
+
+**Scale-free.** Raw prices and raw volumes never appear. Features are log returns, ratios
+to moving averages, ranges divided by price, and volumes relative to their own history.
+Tests check that multiplying every price by 1000, or every volume by 7, or one coin's price
+by 1000, leaves every feature unchanged.
+
+| Group | Features |
+|---|---|
+| momentum | `ret_1h/4h/24h/7d`, `sma_ratio_24h/7d`, `ema_ratio_24h_7d`, `rsi_14h` |
+| volatility | `vol_24h/7d`, `vol_ratio_24h_7d`, `rv_bar`, `rv_24h` (from 1m returns), `downside_share_24h` (semivariance), `realized_skew_24h`, `atr_24h_pct`, `range_bar` |
+| volume | `rel_volume_24h_7d`, `volume_z_7d`, `taker_imbalance_bar/24h` (order flow), `illiquidity_ratio_24h_7d` (Amihud), `trade_size_ratio_24h_7d` |
+| cross_asset | `ret_vs_btc_24h`, `corr_btc_7d`, `beta_btc_7d`, `ret_vs_index_24h`, `corr_index_7d`, `beta_index_7d` |
+| market | `index_ret_24h/7d`, `index_vol_24h`, `btc_index_weight`, `breadth_24h`, `dispersion_24h` |
+| calendar | `hour_sin/cos`, `dow_sin/cos`, `is_weekend` (UTC, at decision time) |
+
+Descriptions of every feature are in `manifest.json` and `src/meridian/features/definitions.py`.
+
+**Targets** are stored in a separate file because they contain the future. For each
+horizon (1h, 4h, 24h): `fwd_ret_{h}` (the real, tradeable log return), `fwd_ret_{h}_voladj`
+(divided by `vol_24h`, known at decision time) and `fwd_smooth_{h}` (log of the average
+close over the next h hours against the current close; experiment only).
+
+**Hold-out guard.** `load_features()` and `features report` drop rows from 2025-01-01
+onward by default, and blank any target whose horizon reaches past that date (a 24h target
+at 2024-12-31 12:00 would otherwise contain 2025 prices). Using hold-out data needs an
+explicit `include_holdout=True` / `--holdout`.
+
+**Market index.** An S&P-style benchmark of the five coins:
+
+- Each coin's weight is proportional to its trailing 90-day USDT volume, measured strictly
+  before each rebalance.
+- It rebalances quarterly (Jan, Apr, Jul and Oct 1, 00:00 UTC).
+- No coin may exceed 35%; any excess is shared pro rata among the rest.
+- A coin needs 30 days of history to join, so SOL entered in October 2020.
+- A divisor keeps the level continuous across rebalances. Between rebalances, weights
+  drift with prices.
+- The index starts at 100 on 2020-10-01.
+- If any constituent's bar is missing, that hour's level is NaN.
+
+Over 2020-10 to 2024 it closed at about 1,319. Its hourly correlation with BTC is 0.91, and
+its volatility is 73% a year against BTC's 63%. Equal weighting is a config option.
+
+**Scaling** (`features/scaling.py`) is not applied to stored data. Three interchangeable
+options are provided for the model milestone:
+
+- `ModelTypeScaler`: pass-through for tree models; for linear models, percentile clipping
+  plus a z-score. It has fitted parameters, so it must be fit on each training window only.
+- `RollingZScore`: per-asset, trailing window only.
+- `CrossSectionalRank`: ranks the assets against each other at each timestamp, scaled to
+  [-1, 1].
+
+**First report** (research data 2020-08 to 2024, 24h horizon):
+
+- The strongest single features have |IC| of about 0.04-0.06.
+  - High market volatility and dispersion come before higher returns (+0.064, +0.046).
+  - Broad, recent market-wide rallies come before weaker returns: `breadth_24h` -0.058,
+    `index_ret_24h` -0.050, `ret_24h` -0.047. This is short-term reversal.
+- The rough noise level is about 0.03, so these signals are weak.
+- 7-day momentum, calendar and order-flow features show no 24h signal on their own.
+- The features fall into a few correlated clusters; PCA needs 13 components for 80% of the
+  variance.
 
 ## Querying with DuckDB
 
@@ -266,7 +348,13 @@ Unit tests cover:
 - per-series failure isolation;
 - live scheduling, failure recovery and lock contention;
 - retry/backoff, DuckDB views and the CLI;
-- resampling: aggregation rules, flagging missing minutes, dropping forming bars and UTC alignment.
+- resampling: aggregation rules, flagging missing minutes, dropping forming bars and UTC alignment;
+- features: no look-ahead (features at T are identical when all data after T is deleted),
+  scale invariance, gap handling (NaN, not filled), late listings and target definitions;
+- market index: weight capping, quarterly dates, level continuity across rebalances,
+  point-in-time weights, missing bars and late listings;
+- hold-out guard and target purging, scalers (training-only fit, point-in-time rolling
+  z-score, cross-sectional rank) and the `features` CLI.
 
 Integration tests download three hours of real 1m data for all five assets and check:
 
@@ -304,7 +392,7 @@ Integration tests download three hours of real 1m data for all five assets and c
 ## Roadmap
 
 1. **Market data foundation** (done)
-2. Feature pipeline
+2. **Feature pipeline** (done)
 3. Baseline strategies and portfolio constraints
 4. Backtesting engine, metrics and benchmarks
 5. Paper broker and live paper-trading loop

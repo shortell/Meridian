@@ -54,6 +54,17 @@ def timeframe_to_ms(timeframe: str) -> int:
     return ms
 
 
+_DURATION_RE = re.compile(r"^([1-9]\d*)([mhd])$")
+
+
+def parse_duration(duration: str) -> pd.Timedelta:
+    """Parse ``15m`` / ``24h`` / ``7d`` style durations (any length, unlike timeframes)."""
+    match = _DURATION_RE.match(duration)
+    if not match:
+        raise ValueError(f"Invalid duration {duration!r}; expected e.g. '15m', '24h', '7d'")
+    return pd.Timedelta(milliseconds=int(match.group(1)) * _UNIT_MS[match.group(2)])
+
+
 def floor_to_grid(ms: int, tf_ms: int) -> int:
     return ms // tf_ms * tf_ms
 

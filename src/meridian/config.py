@@ -8,9 +8,9 @@ commands behave the same regardless of the current working directory.
 from __future__ import annotations
 
 import os
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -76,6 +76,39 @@ class IngestionConfig(_Model):
         return to_utc_timestamp(value).to_pydatetime()
 
 
+class MarketIndexConfig(_Model):
+    """S&P-style market index over the trading universe (see AGENTS.md section 11)."""
+
+    weighting: Literal["volume", "equal"] = "volume"
+    lookback_days: int = Field(default=90, gt=0)
+    min_lookback_days: int = Field(default=30, gt=0)
+    rebalance_months: Literal[1, 3, 6, 12] = 3
+    max_weight: float = Field(default=0.35, gt=0, le=1)
+    base_level: float = Field(default=100.0, gt=0)
+
+
+class FeaturesConfig(_Model):
+    base_timeframe: str = "1m"
+    decision_interval: str = "1h"
+    # Data at or after this instant is the final hold-out: research tooling refuses it.
+    holdout_start: datetime = datetime(2025, 1, 1, tzinfo=UTC)
+    target_horizons: list[str] = Field(default_factory=lambda: ["1h", "4h", "24h"],
+                                       min_length=1)
+    benchmark_asset: str = "BTC"
+    market_index: MarketIndexConfig = Field(default_factory=MarketIndexConfig)
+
+    @field_validator("base_timeframe", "decision_interval")
+    @classmethod
+    def _check_tf(cls, tf: str) -> str:
+        timeframe_to_ms(tf)
+        return tf
+
+    @field_validator("holdout_start", mode="before")
+    @classmethod
+    def _parse_holdout(cls, value: Any) -> Any:
+        return to_utc_timestamp(value).to_pydatetime()
+
+
 class LiveConfig(_Model):
     lock_timeout_seconds: float = Field(default=30.0, ge=0)
 
@@ -111,6 +144,10 @@ class PathsConfig(_Model):
     def lock_file(self) -> Path:
         return self.meta_dir / "collector.lock"
 
+    @property
+    def features_dir(self) -> Path:
+        return self.data_root / "features"
+
 
 class LoggingConfig(_Model):
     level: str = "INFO"
@@ -121,6 +158,7 @@ class Settings(_Model):
     retry: RetryConfig = Field(default_factory=RetryConfig)
     ingestion: IngestionConfig
     live: LiveConfig = Field(default_factory=LiveConfig)
+    features: FeaturesConfig = Field(default_factory=FeaturesConfig)
     paths: PathsConfig
     logging: LoggingConfig = Field(default_factory=LoggingConfig)
 

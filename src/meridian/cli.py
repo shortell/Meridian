@@ -7,6 +7,7 @@ Commands:
     validate  run data-quality checks and save a report
     status    show stored coverage per series
     query     run a SQL query against the DuckDB views
+    features  build | status | report on the feature and target tables
 """
 
 from __future__ import annotations
@@ -201,6 +202,74 @@ def cmd_query(app: App, args: argparse.Namespace) -> int:
     return 0
 
 
+# ---------------------------------------------------------------------------- features
+def cmd_features_build(app: App, args: argparse.Namespace) -> int:
+    from meridian.features.build import build_from_store, write_feature_set
+
+    assets = [a.upper() for a in (args.assets or app.settings.ingestion.assets)]
+    started = time.perf_counter()
+    fs = build_from_store(app.processed, app.settings, assets)
+    out = write_feature_set(fs, app.settings)
+    f = fs.features
+    print(f"Built {len(f):,} rows x {f.shape[1] - 2} features for {len(assets)} assets "
+          f"({f['time'].min():%Y-%m-%d %H:%M} -> {f['time'].max():%Y-%m-%d %H:%M} UTC) "
+          f"in {time.perf_counter() - started:.0f}s")
+    print(f"Targets: {', '.join(c for c in fs.targets.columns if c not in ('time', 'asset'))}")
+    print(f"Written to {out}")
+    return 0
+
+
+def cmd_features_status(app: App, args: argparse.Namespace) -> int:
+    from meridian.features.build import read_manifest
+
+    try:
+        m = read_manifest(app.settings)
+    except FileNotFoundError as exc:
+        print(exc)
+        return 1
+    print(f"Feature set v{m['feature_set_version']}  built {m['created_at']}  "
+          f"commit {str(m['git_commit'])[:10]}")
+    print(f"Interval {m['decision_interval']}  assets {', '.join(m['assets'])}  "
+          f"rows {m['rows']:,}")
+    print(f"Range {m['time_range'][0]} -> {m['time_range'][1]}  "
+          f"(hold-out from {m['config']['holdout_start']})")
+    groups: dict[str, list[str]] = {}
+    for feat in m["features"]:
+        groups.setdefault(feat["group"], []).append(feat["name"])
+    for group, names in groups.items():
+        print(f"  {group:<12} {', '.join(names)}")
+    print(f"Targets: {', '.join(m['targets'])}")
+    return 0
+
+
+def cmd_features_report(app: App, args: argparse.Namespace) -> int:
+    from meridian.features.build import load_features
+    from meridian.features.definitions import FEATURE_NAMES
+    from meridian.features.report import build_report, format_report
+    from meridian.features.targets import target_names
+
+    if args.holdout:
+        print("WARNING: including the hold-out period. Decisions made after looking at "
+              "these numbers invalidate the hold-out (AGENTS.md section 11).", file=sys.stderr)
+    try:
+        table = load_features(app.settings, include_holdout=args.holdout, with_targets=True)
+    except FileNotFoundError as exc:
+        print(exc)
+        return 1
+    if args.start:
+        table = table[table["time"] >= to_utc_timestamp(args.start)]
+    horizons = app.settings.features.target_horizons
+    targets = [t for t in target_names(horizons) if t.startswith("fwd_ret_") and
+               not t.endswith("_voladj")]
+    primary = f"fwd_ret_{args.horizon}"
+    if primary not in targets:
+        raise ValueError(f"--horizon must be one of {', '.join(horizons)}")
+    features = [c for c in FEATURE_NAMES if c in table.columns]
+    rep = build_report(table, features, targets, primary)
+    print(format_report(rep, primary))
+    return 0
+
+
 # ------------------------------------------------------------------------------ parser
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="meridian", description=__doc__,
@@ -243,6 +312,20 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("sql", help="e.g. \"SELECT * FROM ohlcv WHERE asset = 'BTC' LIMIT 5\"")
     p.add_argument("--max-rows", type=int, default=40)
     p.set_defaults(func=cmd_query)
+
+    p = sub.add_parser("features", help="build and inspect the feature/target tables")
+    fsub = p.add_subparsers(dest="features_command", required=True)
+    fp = fsub.add_parser("build", help="compute features + targets from stored 1m candles")
+    fp.add_argument("--assets", nargs="+", metavar="ASSET", help="subset of assets")
+    fp.set_defaults(func=cmd_features_build)
+    fp = fsub.add_parser("status", help="show what the stored feature set contains")
+    fp.set_defaults(func=cmd_features_status)
+    fp = fsub.add_parser("report", help="correlation, PCA and IC diagnostics (research data)")
+    fp.add_argument("--horizon", default="24h", help="primary target horizon (default 24h)")
+    fp.add_argument("--start", help="only rows from this UTC date, e.g. 2022-01-01")
+    fp.add_argument("--holdout", action="store_true",
+                    help="also use hold-out data (final evaluation only)")
+    fp.set_defaults(func=cmd_features_report)
     return parser
 
 
@@ -254,7 +337,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"error: could not load settings: {exc}", file=sys.stderr)
         return 2
     level = args.log_level or settings.logging.level
-    log_dir = settings.paths.log_dir if args.command in ("ingest", "live", "process") else None
+    log_dir = (settings.paths.log_dir
+               if args.command in ("ingest", "live", "process", "features") else None)
     configure_logging(level, log_dir, name=args.command)
     app = App.from_settings(settings)
     try:

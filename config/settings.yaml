@@ -46,6 +46,25 @@ live:
   # How long a live cycle waits for another writer (e.g. a manual `meridian ingest`).
   lock_timeout_seconds: 30
 
+features:
+  # Features are computed from bars derived from this stored timeframe.
+  base_timeframe: 1m
+  # One feature row per asset per decision interval (trading decisions are hourly).
+  decision_interval: 1h
+  # Final hold-out: research tooling refuses data at or after this instant.
+  holdout_start: 2025-01-01
+  # Forward-return targets (labels) built alongside features, stored separately.
+  target_horizons: ["1h", "4h", "24h"]
+  # Asset used for "relative to BTC" features.
+  benchmark_asset: BTC
+  market_index:
+    weighting: volume        # volume (S&P-style, liquidity-weighted) | equal
+    lookback_days: 90        # trailing USDT volume window used to set weights
+    min_lookback_days: 30    # an asset needs this much history to be included
+    rebalance_months: 3      # quarterly, like the S&P 500
+    max_weight: 0.35         # single-asset cap (redistributed pro rata)
+    base_level: 100
+
 paths:
   data_root: ../data
 
