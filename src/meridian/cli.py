@@ -301,11 +301,12 @@ def cmd_decide(app: App, args: argparse.Namespace) -> int:
         asset, _, weight = item.partition("=")
         holdings[asset.upper()] = float(weight)
     strategy = build_strategy(args.strategy, settings)
-    output = strategy.decide(snapshot_at(table, at))
+    snapshot = snapshot_at(table, at)
+    output = strategy.decide(snapshot)
     state = PortfolioState(time=at, equity=settings.portfolio.initial_capital,
                            weights=pd.Series(holdings, dtype="float64"))
     decision = PortfolioManager(settings.portfolio, settings.costs).decide(
-        output, state, strategy.name)
+        output, state, strategy.name, features=snapshot.features)
     if args.json:
         print(json.dumps(decision.to_record(), indent=2))
         return 0
@@ -430,6 +431,36 @@ def cmd_paper_step(app: App, args: argparse.Namespace) -> int:
     return 0 if result.status != "stale_data" else 1
 
 
+def cmd_paper_reset_kill_switch(app: App, args: argparse.Namespace) -> int:
+    """Manual reset after the kill switch halted trading. Requires --yes."""
+    from meridian.paper import PaperStore
+    from meridian.paper.valuation import latest_prices, value_account
+    from meridian.portfolio.manager import reset_kill_switch
+
+    settings = app.settings
+    store = PaperStore(settings.paths.paper_dir / settings.paper.portfolio)
+    if not store.exists():
+        print(f"No paper portfolio {settings.paper.portfolio!r}.", file=sys.stderr)
+        return 1
+    # The paper trader reloads state.json at every step, so the reset is picked up next hour.
+    state = store.load()
+    if state.risk.halted_at is None:
+        print("The kill switch is not active; nothing to reset.")
+        return 0
+    equity = value_account(state.account, latest_prices(
+        app.processed, settings, state.account.positions)).equity
+    print(f"Kill switch tripped at {state.risk.halted_at}. Resetting resumes trading and "
+          f"restarts the all-time peak at the current equity {equity:,.2f}.")
+    if not args.yes:
+        print("Re-run with --yes to confirm.")
+        return 1
+    reset_kill_switch(state.risk, equity)
+    store.commit(state)
+    logger.info("paper kill switch reset by the user for %r", settings.paper.portfolio)
+    print("Reset. Trading resumes at the next hourly decision.")
+    return 0
+
+
 def cmd_paper_status(app: App, args: argparse.Namespace) -> int:
     from meridian.paper import PaperStore
 
@@ -440,6 +471,7 @@ def cmd_paper_status(app: App, args: argparse.Namespace) -> int:
               "Run `meridian paper step` or `meridian paper run`.")
         return 1
     from meridian.paper.valuation import latest_prices, value_account
+    from meridian.portfolio.manager import risk_status
 
     state = store.load()
     acct = state.account
@@ -451,10 +483,7 @@ def cmd_paper_status(app: App, args: argparse.Namespace) -> int:
     equity = val.equity
     pnl = equity - state.initial_capital
     print(f"Portfolio {state.name!r} ({state.strategy}, paper) created {state.created_at}")
-    breaker = (f"ACTIVE until {state.risk.breaker_until}" if state.risk.breaker_until
-               else "off")
-    print(f"Last decision: {state.last_decision_time}   circuit breaker: {breaker} "
-          f"(trips {state.risk.trips})")
+    print(f"Last decision: {state.last_decision_time}   risk: {risk_status(state.risk)}")
     print(f"Equity {equity:,.2f} {settings.exchange.quote_currency} "
           f"({pnl:+,.2f}, {pnl / state.initial_capital:+.2%})   cash {acct.cash:,.2f} "
           f"({acct.cash / equity:.1%})   fees paid {acct.fees_paid:,.2f}   "
@@ -586,6 +615,10 @@ def build_parser() -> argparse.ArgumentParser:
     pp = psub.add_parser("status", help="show the paper portfolio")
     pp.add_argument("--fills", type=int, default=10, help="show the last N fills")
     pp.set_defaults(func=cmd_paper_status)
+    pp = psub.add_parser("reset-kill-switch",
+                         help="resume trading after the kill switch halted it (after review)")
+    pp.add_argument("--yes", action="store_true", help="confirm the reset")
+    pp.set_defaults(func=cmd_paper_reset_kill_switch)
 
     p = sub.add_parser("dashboard", help="open the read-only Streamlit dashboard")
     p.add_argument("--port", type=int, default=8501)

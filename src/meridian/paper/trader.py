@@ -144,7 +144,7 @@ class PaperTrader:
         manager = PortfolioManager(self.settings.portfolio, self.settings.costs,
                                    risk=state.risk)
         decision = manager.decide(output, PortfolioState(t, equity, weights),
-                                  self.strategy.name)
+                                  self.strategy.name, features=snapshot.features)
         equity_row = {"time": t, "equity": equity, "cash": account.cash,
                       "invested": 1.0 - account.cash / equity,
                       **{a: float(weights.get(a, 0.0)) for a in market.close.columns}}

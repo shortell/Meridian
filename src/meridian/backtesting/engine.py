@@ -37,6 +37,7 @@ class BacktestResult:
     rejections: pd.DataFrame
     decisions: list[dict] = field(default_factory=list)
     breaker_trips: int = 0
+    halted_at: pd.Timestamp | None = None     # kill switch trip time, if it tripped
 
 
 def _frame(rows: list, columns: list[str]) -> pd.DataFrame:
@@ -88,7 +89,8 @@ def run_backtest(strategy: Strategy, features: pd.DataFrame, market: MarketData,
                       **{a: float(weights.get(a, 0.0)) for a in assets}})
 
         output = strategy.decide(snap)
-        decision = manager.decide(output, PortfolioState(t, equity, weights), label)
+        decision = manager.decide(output, PortfolioState(t, equity, weights), label,
+                                  features=snap.features)
         if record_decisions:
             decisions.append(decision.to_record())
 
@@ -109,4 +111,5 @@ def run_backtest(strategy: Strategy, features: pd.DataFrame, market: MarketData,
         rejections=_frame(rejections, list(Rejection.__dataclass_fields__)),
         decisions=decisions,
         breaker_trips=manager.risk.trips,
+        halted_at=manager.risk.halted_at,
     )

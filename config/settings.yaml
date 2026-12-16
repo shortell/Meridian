@@ -78,9 +78,26 @@ portfolio:
   max_turnover: 0.5          # discretionary traded value per decision, fraction of equity
   min_trade_value: 10        # USDT; smaller orders are skipped
   cost_gate_multiplier: 1.0  # models: buy only if expected return > 1.0 x round-trip cost
-  circuit_breaker: true      # set false to disable the drawdown circuit breaker
-  max_drawdown: 0.15         # circuit breaker: go to cash at a 15% drawdown from peak...
-  breaker_cooldown: 7d       # ...stay in cash this long, then restart with peak = equity
+  # Risk layers, chosen in experiments/risk_overlay.py (docs/review-log.md, M4b).
+  # They only ever reduce exposure; the strategy never sees or overrides them.
+  vol_target:                # scale the book so estimated volatility <= target
+    enabled: false           # off: lowered returns ~1:1 with risk; no risk-adjusted gain
+    target: 0.50             # annualized
+    vol_feature: vol_7d      # per-asset volatility estimate (std of 1h log returns)
+    corr_feature: corr_btc_7d  # one-factor correlation via each coin's BTC correlation
+    min_exposure: 0.0
+  drawdown_scaling:          # shrink exposure as drawdown deepens, regrow on recovery
+    enabled: true
+    start: 0.15              # full size up to a 15% drawdown...
+    end: 0.35                # ...falling linearly to `floor` at 35%
+    floor: 0.5
+    peak_window: 180d        # drawdown from the highest equity of the last 180 days
+  kill_switch:               # hard stop for a broken system: sell all, halt until reset
+    enabled: true
+    max_drawdown: 0.75       # from the all-time peak; beyond any research-period drawdown
+  circuit_breaker: false     # legacy: cash for breaker_cooldown at max_drawdown, then restart
+  max_drawdown: 0.15
+  breaker_cooldown: 7d
 
 strategies:
   momentum:
@@ -100,7 +117,11 @@ backtest:
   start: null                # null = first feature row (2020-08-11); ends at the hold-out
   period: YE                 # per-period (walk-forward) reporting: YE | QE | ME
   record_decisions: true     # save every decision's audit record (decisions.jsonl.gz)
-  compare_without_breaker: true  # also run each strategy with the breaker off
+  variants:                  # extra runs named <strategy>@<variant> (portfolio overrides)
+    no_overlay:              # the same strategy with every risk layer off
+      vol_target: {enabled: false}
+      drawdown_scaling: {enabled: false}
+      kill_switch: {enabled: false}
   workers: 0                 # parallel processes; 0 = auto, 1 = sequential
 
 paper:

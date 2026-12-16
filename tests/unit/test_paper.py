@@ -165,3 +165,40 @@ def test_cli_paper_commands(data_root, tmp_path, capsys):
     assert cli.main([*base, "status"]) == 0
     out = capsys.readouterr().out
     assert "'cli_test' (equal_weight, paper)" in out and "Equity 10,000.00" in out
+
+
+def test_kill_switch_halts_paper_trading_until_reset_by_cli(data_root, tmp_path, capsys):
+    import yaml
+
+    from meridian import cli
+
+    name = "kill_test"
+    cfg = tmp_path / "settings.yaml"
+    cfg.write_text(yaml.safe_dump({
+        "ingestion": {"assets": list(ASSETS), "timeframes": ["1m"]},
+        "paths": {"data_root": str(data_root)},
+        "paper": {"portfolio": name, "feature_lookback_days": 25},
+        "portfolio": {"kill_switch": {"enabled": True, "max_drawdown": 0.35}},
+    }))
+    from meridian.config import load_settings
+    settings = load_settings(cfg)
+    tr = trader(settings)
+    run_steps(tr, n=2)
+    store = PaperStore(settings.paths.paper_dir / name)
+    state = store.load()
+    state.risk.high_water = 1e9                      # pretend equity fell far from a peak
+    store.commit(state)
+    result = tr.step(T0 + 2 * H + LAG)
+    assert {f.reason for f in result.fills} == {"kill_switch"}
+    assert store.load().risk.halted_at == T0 + 2 * H
+    assert tr.step(T0 + 3 * H + LAG).fills == []      # stays halted, buys nothing
+
+    base = ["--config", str(cfg), "--log-level", "WARNING", "paper"]
+    capsys.readouterr()
+    assert cli.main([*base, "status"]) == 0
+    assert "HALTED by kill switch" in capsys.readouterr().out
+    assert cli.main([*base, "reset-kill-switch"]) == 1                # needs --yes
+    assert store.load().risk.halted_at is not None
+    assert cli.main([*base, "reset-kill-switch", "--yes"]) == 0
+    assert store.load().risk.halted_at is None
+    assert {f.side for f in tr.step(T0 + 4 * H + LAG).fills} == {"buy"}   # trading again

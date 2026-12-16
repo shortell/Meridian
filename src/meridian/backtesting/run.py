@@ -31,7 +31,7 @@ from meridian.backtesting.benchmarks import compute_benchmarks
 from meridian.backtesting.engine import BacktestResult, run_backtest
 from meridian.backtesting.market_data import MarketData
 from meridian.backtesting.metrics import performance, period_table
-from meridian.config import Settings
+from meridian.config import PortfolioConfig, Settings
 from meridian.features.build import git_commit, output_dir, read_manifest
 from meridian.ingestion.store import atomic_write_parquet
 from meridian.strategies import build_strategy
@@ -59,7 +59,24 @@ def load_index_level(settings: Settings) -> pd.Series | None:
     return df.set_index("time")["level"]
 
 
-NO_BREAKER_SUFFIX = "_no_breaker"
+VARIANT_SEP = "@"
+
+
+def _merge(base: dict, overrides: dict) -> dict:
+    out = dict(base)
+    for key, value in overrides.items():
+        if isinstance(value, dict) and isinstance(out.get(key), dict):
+            out[key] = _merge(out[key], value)
+        else:
+            out[key] = value
+    return out
+
+
+def with_portfolio(settings: Settings, overrides: dict) -> Settings:
+    """``settings`` with portfolio fields replaced (nested dicts merged, then validated)."""
+    portfolio = PortfolioConfig.model_validate(
+        _merge(settings.portfolio.model_dump(), overrides))
+    return settings.model_copy(update={"portfolio": portfolio})
 
 
 def _job(args: tuple) -> BacktestResult:
@@ -77,11 +94,10 @@ def run_strategies(settings: Settings, strategy_names: Sequence[str], features: 
                    start: pd.Timestamp | None = None, end: pd.Timestamp | None = None,
                    holdout: bool = False) -> BacktestRun:
     started = time.perf_counter()
-    no_breaker = settings.model_copy(update={
-        "portfolio": settings.portfolio.model_copy(update={"circuit_breaker": False})})
     jobs = [(name, name, settings, features, market, start, end) for name in strategy_names]
-    if settings.backtest.compare_without_breaker and settings.portfolio.circuit_breaker:
-        jobs += [(name + NO_BREAKER_SUFFIX, name, no_breaker, features, market, start, end)
+    for variant, overrides in settings.backtest.variants.items():
+        changed = with_portfolio(settings, overrides)
+        jobs += [(name + VARIANT_SEP + variant, name, changed, features, market, start, end)
                  for name in strategy_names]
     workers = settings.backtest.workers or min(len(jobs), os.cpu_count() or 1)
     if workers > 1 and len(jobs) > 1:
@@ -100,6 +116,8 @@ def run_strategies(settings: Settings, strategy_names: Sequence[str], features: 
         rows[name] = performance(res.equity["equity"], res.fills, res.equity["invested"],
                                  compare)
         rows[name]["breaker_trips"] = res.breaker_trips
+        rows[name]["kill_switch_at"] = (res.halted_at.isoformat()
+                                        if res.halted_at is not None else "")
     for name in bench.columns:
         rows[name] = performance(bench[name], benchmarks={
             k: v for k, v in compare.items() if k != name})

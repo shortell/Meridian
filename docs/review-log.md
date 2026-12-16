@@ -177,12 +177,68 @@ keep unless you object; **[finding]** = a result you should know about.
 
 ---
 
+## Milestone 4b - Risk layers replace the 15% circuit breaker
+
+You approved trying volatility targeting, gradual drawdown de-risking and a hard kill
+switch ("try it out and see what works"). Experiment: `experiments/risk_overlay.py`,
+results in `experiments/results/risk_overlay_20261216T014940Z.csv`. Settings were chosen
+on 2020-08-11 to 2022-12-31 ("select") and checked on 2023-2024 ("check"). 2025+ was not
+loaded.
+
+31. **[finding] Legacy breaker: worst option in both windows.** Equal-weight Sharpe 0.97
+    vs 1.22 with no risk layer (select) and 1.38 vs 2.08 (check). This confirms entry 10.
+32. **[finding] Volatility targeting = de-leveraging, no free lunch.** It cut volatility
+    and drawdown, but return fell about as much: equal-weight full-period Sharpe 1.37-1.44
+    for targets of 30-60% vs 1.46 without. It made volatility_adjusted and momentum worse.
+    The one-factor estimate also runs about 15% low (the 40% target realized 47% in the
+    select window). **Built, tested, switched off by default.**
+33. **[finding] Drawdown scaling helped in the bear-heavy window, cost a little in the
+    bull window.** Select-window Sharpe (equal-weight / volatility-adjusted):
+    - no layer: 1.22 / 1.14;
+    - 10->25% from the all-time peak: 1.40 / 1.53;
+    - 15->35% from the 180-day peak: 1.42 / 1.37.
+
+    In the check window (2023-24 bull, shallow drawdowns) every layer lagged no layer:
+    2.08 / 1.76 vs 1.81 / 1.57 for 15->35%, and only 1.70 / 1.42 for the all-time version.
+    That one halved the 2023-24 return, because it stayed de-risked long after 2022.
+34. **[open] Which drawdown setting: I deviated from my own selection rule.** Strictly by
+    the select window, "10->25% from the all-time peak" won. I chose "15->35%, 180-day
+    peak" instead:
+    - it is nearly as good in select;
+    - it costs much less in check;
+    - over the full period it is best on Sharpe and Calmar (equal-weight 1.54 / 1.53 vs
+      1.46 / 1.41 without; max drawdown 64% vs 76%; CAGR 98% vs 107%).
+
+    Using the check window to choose means it is no longer an unbiased confirmation. The
+    2025 hold-out still is. If you want the strict rule, set `start: 0.10, end: 0.25,
+    peak_window: ""`.
+35. **[finding] Momentum is hurt by every layer** (full Sharpe 1.32 without, 1.05-1.24
+    with). It already holds cash when nothing has positive momentum, so the overlay
+    de-risks twice. The overlay is global for now; per-strategy settings are a possible
+    later change, not done.
+36. **[finding -> default] The kill switch cannot be a 35% market stop.** At 35% it
+    tripped for every strategy by May 2021 (momentum in Sep 2020), then sat in cash for
+    3-4 years. At 50% it still tripped in 2021-22. Its select-window "wins" are luck: it
+    happened to be in cash for the 2022 crash. With drawdown scaling on, the worst
+    research drawdowns are 54-64%. I set the switch to **75% from the all-time peak**, so
+    it never trips in 2020-2024. It is a last resort for a broken system or model, not
+    risk management. Reset is manual: `meridian paper reset-kill-switch --yes`, which also
+    restarts the all-time peak.
+37. **[default] Mechanics:**
+    - the layers multiply the invested targets after the 30% cap and 10% reserve, so
+      every limit still holds, and they never add exposure;
+    - small changes in exposure still pass the 2% rebalance band, so turnover rose only
+      modestly (equal-weight 2.2 -> 3.3x a year);
+    - the 180-day peak is tracked as daily maxima, stored in the paper `state.json`;
+      older state files load with empty values;
+    - "breaker on/off" runs are now general variants (`backtest.variants`, named
+      `strategy@variant`). Old saved runs with `_no_breaker` still display correctly;
+    - the legacy breaker remains available (`circuit_breaker: true`) but defaults off.
+
+---
+
 ## Not done yet (waiting for you)
 
-- **Nothing from Milestones 4-6 is committed.** Your rule is to commit only when you ask.
-  All of it is on branch `milestone-4-backtest` (built on `milestone-3-strategies`). I'd
-  suggest one commit per milestone.
-- **Milestone 7 (predictive models) not started.** It's the research-heavy milestone: ridge
-  and LightGBM, the 1h/4h/24h ensemble, walk-forward model selection, MLflow, and the
-  cost gate. Its evaluation depends on your answer to entry 10 (circuit breaker), so I
-  stopped here rather than build on an assumption you might reverse.
+- Milestones 4-6 are committed (f13c454, a2ada86, 9e271bd on `milestone-4-backtest`).
+  The risk-layer work (4b) is on `milestone-4b-risk-overlay` and is **not committed**.
+- **Milestone 7 (predictive models) not started.** Entry 10 is now answered by 4b.

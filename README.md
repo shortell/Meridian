@@ -69,10 +69,11 @@ and `--log-level`.
 | `meridian features build [--assets ...]` | Rebuilds the feature, target and market-index tables from stored 1m candles (full rebuild, about 15 s). |
 | `meridian features status` | Shows what the stored feature set contains: range, assets, features by group, targets, build commit. |
 | `meridian features report [--horizon 24h] [--start DATE] [--holdout]` | Correlated pairs, PCA and information coefficients per feature. Research period only unless `--holdout` is given (final evaluation only). |
-| `meridian backtest [--strategies ...] [--start DATE] [--end DATE] [--label X] [--no-save] [--holdout]` | Simulates the strategies (and, by default, each again with the circuit breaker off) over the research period, prints metrics and per-year returns against the benchmarks, and saves everything under `data/backtests/`. `--holdout` evaluates 2025+ instead: do that once, at the very end. |
+| `meridian backtest [--strategies ...] [--start DATE] [--end DATE] [--label X] [--no-save] [--holdout]` | Simulates the strategies (and each again under every `backtest.variants` setting) over the research period, prints metrics and per-year returns against the benchmarks, and saves everything under `data/backtests/`. `--holdout` evaluates 2025+ instead: do that once, at the very end. |
 | `meridian paper run [--max-steps N] [--no-sync]` | Live paper trading: decides once an hour (about 75 s after each hour) on real prices, fills are simulated. Downloads new candles itself, so `meridian live` is not needed alongside it. Restart any time; missed hours are not traded retroactively. |
 | `meridian paper step [--no-sync]` | Makes the decision for the latest hour if it hasn't been made (for schedulers such as Windows Task Scheduler). |
-| `meridian paper status [--fills N]` | Paper portfolio: equity and P&L at the latest price, cash, positions with average cost and unrealized P&L, breaker state, recent fills. |
+| `meridian paper status [--fills N]` | Paper portfolio: equity and P&L at the latest price, cash, positions with average cost and unrealized P&L, risk state, recent fills. |
+| `meridian paper reset-kill-switch [--yes]` | After the kill switch halted trading and you have reviewed why: resumes trading and restarts the all-time peak at the current equity. Without `--yes` it only explains what would happen. |
 | `meridian dashboard [--port 8501] [--address localhost] [--headless]` | Opens the read-only Streamlit dashboard. It listens on this PC only by default; `--address 0.0.0.0` shares it on your network. |
 | `meridian decide [--strategy NAME] [--at TIME] [--holdings BTC=0.3 ...] [--json]` | Shows one decision at a past hour: desired, target and post-trade weights, each trade with its reason, skipped trades and estimated cost. Starts from all cash unless `--holdings` is given. `--json` prints the full audit record. |
 
@@ -330,13 +331,13 @@ strategy with state (its picks); the backtester resets it before every run.
 **Portfolio manager** (`src/meridian/portfolio/manager.py`) is independent of the
 strategy. Each hour it:
 
-1. **Checks risk.** At a 15% drawdown from peak equity the circuit breaker sells
-   everything and stays in cash for 7 days. Trading then resumes with the peak reset to
-   current equity.
+1. **Checks risk** (details under *Risk layers* below). The kill switch, if tripped,
+   sells everything and halts; otherwise the drawdown overlay may shrink the invested
+   part.
 2. **Sets targets.** Desired weights are scaled to the 90% investable budget (10% USDT
    reserve) and capped at 30% per asset. Excess over a cap goes pro rata to the other
    holdings, and to cash if they are all capped too.
-3. **Forces corrections.** Selling always happens for the circuit breaker, for an asset
+3. **Forces corrections.** Selling always happens for the kill switch, for an asset
    that drifted above 32% (cap plus 2% tolerance), or when cash fell below 8%.
 4. **Filters discretionary trades:**
    - Changes smaller than 2% of equity are skipped (a full exit is always allowed).
@@ -347,8 +348,24 @@ strategy. Each hour it:
    - Orders under 10 USDT are skipped.
 
 So a decision does not imply a trade. Every decision produces an audit record of inputs,
-targets, trades and skipped trades, each with a reason. All limits are in the `portfolio`,
-`costs` and `strategies` sections of `config/settings.yaml`.
+targets, exposure, trades and skipped trades, each with a reason. All limits are in the
+`portfolio`, `costs` and `strategies` sections of `config/settings.yaml`.
+
+### Risk layers (Milestone 4b)
+
+Each layer can only reduce exposure and is enforced outside the strategy:
+
+| Layer | Default | What it does |
+|---|---|---|
+| Drawdown scaling | **on**: 15% -> 35%, floor 50%, 180-day peak | Full size until the drawdown from the highest equity of the last 180 days reaches 15%, then linearly down to half size at 35%. Size grows back as equity recovers. |
+| Kill switch | **on**: 75% from the all-time peak | Sells everything and halts. It never resets by itself: run `meridian paper reset-kill-switch --yes` after reviewing. It is meant to catch a broken system, so it sits beyond every drawdown seen in 2020-2024. |
+| Volatility targeting | off (target 50%) | Scales the book so its estimated volatility (per-asset `vol_7d`, one-factor correlation through `corr_btc_7d`) stays at or below the target. |
+| Legacy circuit breaker | off | The original rule: cash for 7 days at a 15% drawdown, then restart. |
+
+Why: the 15% breaker tripped 32-39 times in 2020-2024 and cut returns 3-4x, because a
+15% drawdown is ordinary for crypto. `experiments/risk_overlay.py` tested 12 settings on
+all three strategies, chose on 2020-08 to 2022 and checked on 2023-2024. Results and
+reasoning are in `docs/review-log.md` (entries 31-37).
 
 ## Backtesting (Milestone 4)
 
@@ -383,25 +400,23 @@ rate.
 are broken down per calendar year (`backtest.period`). `walk_forward_splits()` provides
 expanding or rolling train/test windows for Milestone 7's models.
 
-**Circuit-breaker comparison:** with `backtest.compare_without_breaker: true` each strategy
-also runs with the breaker off (`<name>_no_breaker`), so its effect is measured, not
-assumed. Runs execute in parallel (`backtest.workers`); all six take about 3 minutes.
+**Variants:** `backtest.variants` names extra runs of every strategy with some portfolio
+settings changed, saved as `<strategy>@<variant>`. The default `no_overlay` turns every
+risk layer off, so the layers' effect is measured, not assumed. Runs execute in parallel
+(`backtest.workers`); the default six take about 4.5 minutes.
 
-**First results** (research period; hold-out untouched; details in
-`docs/review-log.md`):
+**Results with the default risk layers** (research period; hold-out untouched):
 
-| | Total | CAGR | Sharpe | Max DD |
-|---|---|---|---|---|
-| equal_weight / no breaker | +618% / +2,327% | 57% / 107% | 1.10 / 1.46 | 64% / 76% |
-| momentum (weekly) / no breaker | +431% / +1,150% | 46% / 78% | 1.02 / 1.32 | 48% / 54% |
-| volatility_adjusted / no breaker | +514% / +1,309% | 51% / 83% | 1.06 / 1.30 | 56% / 73% |
-| btc_hold | +688% | 60% | 1.10 | 77% |
-| equal_weight_hold | +1,256% | 81% | 1.21 | 75% |
-| market_index | +1,222% | 84% | 1.24 | 78% |
+| | Total | CAGR | Sharpe | Max DD | Avg exposure |
+|---|---|---|---|---|---|
+| equal_weight / @no_overlay | +1,927% / +2,327% | 98% / 107% | 1.54 / 1.46 | 64% / 76% | 75% / 89% |
+| momentum (weekly) / @no_overlay | +641% / +1,150% | 58% / 78% | 1.17 / 1.32 | 54% / 53% | 50% / 57% |
+| volatility_adjusted / @no_overlay | +1,239% / +1,309% | 81% / 83% | 1.43 / 1.30 | 62% / 73% | 76% / 89% |
+| btc_hold | +688% | 60% | 1.10 | 77% | |
+| equal_weight_hold | +1,256% | 81% | 1.21 | 75% | |
+| market_index | +1,222% | 84% | 1.24 | 78% | |
 
-The 15% circuit breaker tripped 32-39 times and cut returns several-fold while lowering
-the worst drawdown only modestly. These are in-sample numbers from one bull-bear-bull
-cycle, not forecasts.
+These are in-sample numbers from one bull-bear-bull cycle, not forecasts.
 
 ## Paper trading (Milestone 5)
 
@@ -454,15 +469,15 @@ from the same modules the CLI uses.
 
 | Tab | Shows |
 |---|---|
-| Paper portfolio | Value and P&L, available cash, realized P&L, fees, breaker state; equity curve and drawdown; allocation incl. cash; daily and cumulative returns; open positions with average cost and unrealized P&L; trade history; every decision with the reason for each trade or skip |
+| Paper portfolio | Value and P&L, available cash, realized P&L, fees, risk state (with a warning and the reset command if the kill switch halted trading); equity curve and drawdown; allocation incl. cash; daily and cumulative returns; open positions with average cost and unrealized P&L; trade history; every decision with the reason for each trade or skip |
 | Live market | Latest 1m prices for a chosen coin (6-72 h, refreshes every minute) and data age. Model forecasts (5/15/30/60 min) will be drawn here in Milestone 7, display-only |
-| Backtests | Pick a saved run: equity curves (log scale) and drawdowns for strategies, no-breaker variants and benchmarks; full metrics table; return by year |
+| Backtests | Pick a saved run: equity curves (log scale) and drawdowns for strategies, variants (e.g. `@no_overlay`) and benchmarks; full metrics table; return by year |
 
 Charts follow a validated colorblind-safe palette:
 
 - Colors follow the entity: BTC is always the same blue, and filtering never repaints
   the remaining series.
-- A no-breaker run shares its strategy's color and is drawn dashed.
+- A variant run (`strategy@variant`) shares its strategy's color and is drawn dashed.
 - Gains are blue and losses red.
 - Every chart has a hover tooltip and a table view.
 
@@ -550,7 +565,12 @@ Unit tests cover:
   not change when future rows change;
 - portfolio manager: reserve, caps and redistribution, the rebalance band, turnover
   scaling, forced cap/reserve corrections, frozen assets, the cost gate, minimum order
-  value, and the circuit breaker (trip, cooldown, reset, disabled); plus the `decide` CLI;
+  value, and the legacy circuit breaker (trip, cooldown, reset, disabled); plus the
+  `decide` CLI;
+- risk layers: portfolio volatility against hand calculations, the drawdown scale,
+  volatility targeting only when above target, the trailing-window peak, the kill switch
+  (trip, liquidation, staying halted through a recovery, manual reset), risk state
+  surviving the paper state file (including older files), and variant settings merging;
 - weekly momentum: re-rank schedule, holding between re-ranks, postponed re-ranks, reset;
 - execution: slippage and fees against hand-calculated fills, a 0.90% round trip,
   average cost and realized P&L, partial fills limited by cash or holdings, rejections;

@@ -3,15 +3,24 @@ and a list of planned trades, independent of which strategy or model produced th
 
 Order of operations for one decision:
 
-1. **Risk.** Track peak equity. At a drawdown of ``max_drawdown`` the circuit breaker trips:
-   every position is sold and the book stays in cash for ``breaker_cooldown``; afterwards
-   trading resumes with the peak reset to current equity.
+1. **Risk.** Track equity peaks. Three independent layers (each can be switched off):
+
+   * **kill switch** - at ``kill_switch.max_drawdown`` from the all-time peak, sell
+     everything and halt. It stays halted until a person resets it; never automatically;
+   * **exposure overlay** - the invested fraction is multiplied by
+     ``min(volatility scale, drawdown scale)``: volatility targeting scales the book so its
+     estimated volatility is at most ``vol_target.target``; drawdown scaling shrinks it
+     linearly between ``drawdown_scaling.start`` and ``end`` (drawdown from the highest
+     equity within ``peak_window``). Both only ever reduce exposure; the rest is cash;
+   * **legacy circuit breaker** (off by default) - at ``max_drawdown`` sell everything,
+     stay in cash for ``breaker_cooldown``, then restart with the peak reset.
 2. **Targets.** Assets the strategy could not evaluate are frozen at their current weight.
    The others' desired weights (expressed as if fully invested) are scaled to the
    investable fraction ``1 - min_reserve``, reduced further if frozen positions use up
    budget, and capped at ``max_weight`` (excess shared pro rata among uncapped holdings;
    any remainder stays in cash).
-3. **Forced trades** always execute: circuit-breaker liquidation, and sells of assets that
+3. **Forced trades** always execute: kill-switch or breaker liquidation, and sells of assets
+   that
    drifted above ``max_weight + limit_tolerance`` or while cash is below
    ``min_reserve - limit_tolerance``.
 4. **Discretionary trades** must pass, in order: the rebalance band (skip small changes,
@@ -32,6 +41,8 @@ import numpy as np
 import pandas as pd
 
 from meridian.config import CostsConfig, PortfolioConfig
+from meridian.ingestion.schema import parse_duration
+from meridian.portfolio.risk import drawdown_scale, portfolio_volatility
 from meridian.strategies.base import StrategyOutput
 
 EPS = 1e-12
@@ -76,9 +87,29 @@ class SkippedTrade:
 
 @dataclass
 class RiskState:
-    peak_equity: float | None = None
+    peak_equity: float | None = None             # legacy breaker (reset after cooldown)
     breaker_until: pd.Timestamp | None = None
     trips: int = 0
+    high_water: float | None = None              # all-time peak; reset only by a person
+    halted_at: pd.Timestamp | None = None        # kill switch tripped (None = trading)
+    # (UTC day, highest equity that day), oldest first, for the trailing-window peak.
+    day_peaks: list[tuple[pd.Timestamp, float]] = field(default_factory=list)
+
+
+def risk_status(risk: RiskState) -> str:
+    """One-line human summary of the hard-stop state."""
+    if risk.halted_at is not None:
+        return f"HALTED by kill switch since {risk.halted_at} (reset needed)"
+    if risk.breaker_until is not None:
+        return f"breaker ACTIVE until {risk.breaker_until}"
+    return "trading normally"
+
+
+def reset_kill_switch(risk: RiskState, equity: float) -> None:
+    """Manual reset after review: trading resumes and the all-time peak restarts here."""
+    risk.halted_at = None
+    risk.high_water = equity
+    risk.day_peaks = []
 
 
 @dataclass(frozen=True)
@@ -98,6 +129,8 @@ class Decision:
     turnover: float                    # sum |executed delta weight|
     estimated_cost: float              # turnover x equity x one-way cost
     notes: dict[str, str] = field(default_factory=dict)
+    exposure: float = 1.0              # overlay multiplier applied to the invested targets
+    halted: bool = False               # kill switch active
 
     @property
     def post_cash_weight(self) -> float:
@@ -113,6 +146,8 @@ class Decision:
             "equity": round(self.equity, 2),
             "drawdown": round(self.drawdown, 6),
             "breaker_active": self.breaker_active,
+            "halted": self.halted,
+            "exposure": round(self.exposure, 4),
             "current": weights(self.current),
             "desired": weights(self.desired),
             "frozen": list(self.frozen),
@@ -160,8 +195,71 @@ class PortfolioManager:
         self.cfg = cfg
         self.costs = costs
         self.risk = risk or RiskState()
+        window = cfg.drawdown_scaling.peak_window
+        self._peak_window = parse_duration(window) if window else None
 
     # ----------------------------------------------------------------- risk
+    def _window_peak(self, time: pd.Timestamp, equity: float) -> float:
+        """Highest equity over the trailing ``peak_window`` (all-time if unset)."""
+        r = self.risk
+        day = time.floor("D")
+        if r.day_peaks and r.day_peaks[-1][0] == day:
+            if equity > r.day_peaks[-1][1]:
+                r.day_peaks[-1] = (day, equity)
+        else:
+            r.day_peaks.append((day, equity))
+        if self._peak_window is not None:
+            cutoff = day - self._peak_window
+            while r.day_peaks and r.day_peaks[0][0] < cutoff:
+                r.day_peaks.pop(0)
+        else:
+            r.day_peaks = [(day, max(p for _, p in r.day_peaks))]
+        return max(p for _, p in r.day_peaks)
+
+    def _kill_switch(self, time: pd.Timestamp, equity: float, notes: dict[str, str]
+                     ) -> bool:
+        r, ks = self.risk, self.cfg.kill_switch
+        r.high_water = max(r.high_water or equity, equity)
+        if r.halted_at is not None:
+            notes["kill_switch"] = (f"HALTED since {r.halted_at.isoformat()}: holding cash "
+                                    "until a person resets it")
+            return True
+        if not ks.enabled:
+            return False
+        dd = 1.0 - equity / r.high_water
+        if dd >= ks.max_drawdown - EPS:
+            r.halted_at = time
+            notes["kill_switch"] = (f"TRIPPED at drawdown {dd:.2%} from the all-time peak "
+                                    f"{r.high_water:,.2f}; selling everything and halting")
+            return True
+        return False
+
+    def _exposure(self, equity: float, peak: float, target: pd.Series,
+                  features: pd.DataFrame | None, notes: dict[str, str]) -> float:
+        """Multiplier in [0, 1] for the invested part of ``target``."""
+        cfg, scales = self.cfg, []
+        dds = cfg.drawdown_scaling
+        if dds.enabled:
+            dd = 1.0 - equity / peak
+            k = drawdown_scale(dd, dds.start, dds.end, dds.floor)
+            scales.append(k)
+            if k < 1.0:
+                notes["drawdown_scaling"] = (f"drawdown {dd:.1%} from the "
+                                             f"{dds.peak_window or 'all-time'} peak: "
+                                             f"exposure x{k:.2f}")
+        vt = cfg.vol_target
+        if vt.enabled:
+            vol = (portfolio_volatility(target, features, vt.vol_feature, vt.corr_feature)
+                   if features is not None else None)
+            if vol is None:
+                notes["vol_target"] = "volatility estimate unavailable: no scaling"
+            elif vol > vt.target:
+                k = max(vt.min_exposure, vt.target / vol)
+                scales.append(k)
+                notes["vol_target"] = (f"estimated volatility {vol:.0%} > target "
+                                       f"{vt.target:.0%}: exposure x{k:.2f}")
+        return min(scales, default=1.0)
+
     def _update_risk(self, time: pd.Timestamp, equity: float, notes: dict[str, str]
                      ) -> tuple[float, bool]:
         r = self.risk
@@ -182,9 +280,14 @@ class PortfolioManager:
 
     # ------------------------------------------------------------- decision
     def decide(self, output: StrategyOutput, state: PortfolioState,
-               strategy: str = "") -> Decision:
+               strategy: str = "", features: pd.DataFrame | None = None) -> Decision:
+        """``features`` (index = asset) feeds the volatility estimate; without it volatility
+        targeting does nothing."""
         cfg, notes = self.cfg, dict(output.notes)
+        halted = self._kill_switch(state.time, state.equity, notes)
+        window_peak = self._window_peak(state.time, state.equity)
         drawdown, breaker = self._update_risk(state.time, state.equity, notes)
+        liquidate = halted or breaker
 
         universe = sorted({*state.weights.index, *output.weights.index, *output.unknown})
         current = state.weights.reindex(universe, fill_value=0.0).astype("float64")
@@ -192,10 +295,14 @@ class PortfolioManager:
         active = [a for a in universe if a not in frozen]
         desired = output.weights.reindex(active, fill_value=0.0).astype("float64")
 
-        if breaker:
+        exposure = 0.0 if liquidate else 1.0
+        if liquidate:
             target_active = pd.Series(0.0, index=active)
         else:
             target_active = constrain_targets(desired, float(current[list(frozen)].sum()), cfg)
+            exposure = self._exposure(state.equity, window_peak, target_active, features,
+                                      notes)
+            target_active = target_active * exposure
         target = pd.concat([target_active, current[list(frozen)]]).reindex(universe)
 
         cash = state.cash_weight
@@ -206,8 +313,8 @@ class PortfolioManager:
             delta = float(target[a] - current[a])
             if abs(delta) <= EPS:
                 continue
-            if breaker:
-                forced[a] = (delta, "circuit_breaker")
+            if liquidate:
+                forced[a] = (delta, "kill_switch" if halted else "circuit_breaker")
             elif delta < 0 and current[a] > cfg.max_weight + cfg.limit_tolerance + EPS:
                 forced[a] = (delta, "cap_breach")
             elif delta < 0 and reserve_breach:
@@ -260,4 +367,5 @@ class PortfolioManager:
             breaker_active=breaker, current=current, desired=desired, frozen=frozen,
             target=target, trades=trades, skipped=sorted(skipped, key=lambda s: s.asset),
             post_weights=post.clip(lower=0), turnover=turnover,
-            estimated_cost=turnover * state.equity * self.costs.one_way, notes=notes)
+            estimated_cost=turnover * state.equity * self.costs.one_way, notes=notes,
+            exposure=exposure, halted=halted)

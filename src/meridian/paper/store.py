@@ -57,6 +57,9 @@ class PaperState:
                 "peak_equity": self.risk.peak_equity,
                 "breaker_until": _iso(self.risk.breaker_until),
                 "trips": self.risk.trips,
+                "high_water": self.risk.high_water,
+                "halted_at": _iso(self.risk.halted_at),
+                "day_peaks": [[d.isoformat(), p] for d, p in self.risk.day_peaks],
             },
             "last_decision_time": _iso(self.last_decision_time),
         }
@@ -71,7 +74,10 @@ class PaperState:
             initial_capital=float(data["initial_capital"]), created_at=data["created_at"],
             account=Account(**data["account"]),
             risk=RiskState(peak_equity=risk["peak_equity"],
-                           breaker_until=_ts(risk["breaker_until"]), trips=risk["trips"]),
+                           breaker_until=_ts(risk["breaker_until"]), trips=risk["trips"],
+                           high_water=risk.get("high_water"),
+                           halted_at=_ts(risk.get("halted_at")),
+                           day_peaks=[(_ts(d), float(p)) for d, p in risk.get("day_peaks", [])]),
             last_decision_time=_ts(data["last_decision_time"]),
         )
 

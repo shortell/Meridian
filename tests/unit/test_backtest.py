@@ -78,7 +78,12 @@ def test_equity_reconciles_with_ledger(prepared, tmp_path):
     # Limits hold at every decision time.
     w = res.equity[list(ASSETS)]
     assert w.max().max() <= 0.30 + 0.02 + 0.01
-    assert (res.equity["cash"] / res.equity["equity"]).min() >= 0.10 - 0.02 - 0.01
+    # Cash can drift below the reserve band within an hour; the next decision must fix it.
+    cash = (res.equity["cash"] / res.equity["equity"]).to_numpy()
+    for c, d in zip(cash, res.decisions, strict=True):
+        if c < 0.10 - 0.02 - 1e-9:
+            assert any(t["reason"] == "reserve_breach" for t in d["trades"])
+            assert d["post_weights"] and 1 - sum(d["post_weights"].values()) >= 0.10 - 1e-6
 
 
 def test_with_flat_prices_equity_falls_by_exactly_the_costs(minutes, tmp_path):
@@ -143,7 +148,8 @@ def test_circuit_breaker_in_a_crash(minutes, tmp_path):
             df[c] *= factor
         crashed[a] = df
     fs, md = prepare(crashed)
-    res = run_backtest(EqualWeight(), fs.features, md, make_settings(tmp_path), start=START)
+    res = run_backtest(EqualWeight(), fs.features, md,
+                       make_settings(tmp_path, circuit_breaker=True), start=START)
     assert res.breaker_trips >= 1
     sold = res.fills[res.fills["reason"] == "circuit_breaker"]
     assert set(sold["asset"]) == set(ASSETS) and (sold["side"] == "sell").all()
@@ -237,7 +243,7 @@ def test_cli_backtest_end_to_end(minutes, tmp_path, capsys):
         "features": {"holdout_start": "2024-02-20",
                      "market_index": {"lookback_days": 10, "min_lookback_days": 3,
                                       "rebalance_months": 1}},
-        "backtest": {"period": "ME"},
+        "backtest": {"period": "ME", "variants": {"breaker": {"circuit_breaker": True}}},
     }))
     base = ["--config", str(cfg), "--log-level", "WARNING"]
     assert cli.main([*base, "backtest"]) == 1                      # features not built
@@ -252,7 +258,7 @@ def test_cli_backtest_end_to_end(minutes, tmp_path, capsys):
     run_dir = next((data_root / "backtests").iterdir())
     manifest = json.loads((run_dir / "manifest.json").read_text())
     assert manifest["holdout"] is False and len(manifest["strategies"]) == 6
-    assert "momentum_no_breaker" in manifest["strategies"] and "momentum_no_breaker" in out
+    assert "momentum@breaker" in manifest["strategies"] and "momentum@breaker" in out
     metrics = pd.read_parquet(run_dir / "metrics.parquet")
     assert set(metrics["name"]) >= {"equal_weight", "btc_hold", "market_index"}
     with gzip.open(run_dir / "momentum" / "decisions.jsonl.gz", "rt") as fh:

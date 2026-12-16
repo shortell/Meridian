@@ -75,7 +75,7 @@ Use the following as configurable defaults:
 | Initial simulated capital | $10,000 |
 | Maximum allocation per asset | 30% |
 | Minimum stablecoin reserve | 10% |
-| Maximum drawdown circuit breaker | 15% |
+| Drawdown risk control | Gradual de-risking: full size to a 15% drawdown (from the 180-day peak), linearly down to half size at 35%. Hard kill switch at 75% from the all-time peak, manual reset only. Replaces the original 15% circuit breaker (see Section 11, decision 11). |
 | Transaction fee assumption | 0.40% (US-exchange level; 0.9% round trip incl. slippage) |
 | Slippage assumption | 0.05% |
 | Execution | Simulated market orders |
@@ -544,3 +544,18 @@ only (2025+ was not examined). They refine the sections above.
 10. **Data split:** research and walk-forward on 2020-08-11 to 2024-12-31. Hold-out from
     2025-01-01 is evaluated once, at the end. Anything selected after looking at hold-out
     results invalidates it as a hold-out.
+11. **Risk layers replace the 15% circuit breaker (2026-12-15, after Milestone 6).** The
+    breaker sold everything at -15% and bought back a week later; in 2020-2024 it tripped
+    32-39 times, cut returns 3-4x and lowered the worst drawdown only from 76% to 64%.
+    A 15% drawdown is ordinary for crypto, so no model can avoid it. Tested in
+    `experiments/risk_overlay.py` (chosen on 2020-08 to 2022, checked on 2023-2024):
+    - **drawdown scaling** (on): exposure falls linearly from full at a 15% drawdown to
+      half at 35%, measured from the 180-day peak, and grows back as equity recovers;
+    - **volatility targeting** (built, off): it lowered return and risk about equally,
+      with no risk-adjusted gain for these strategies;
+    - **kill switch** (on, 75% from the all-time peak): sells everything and halts until
+      a person resets it. It is a last resort for a broken system, not a market-timing
+      tool: at 35% or 50% it tripped in ordinary 2021 corrections and then sat in cash
+      for years;
+    - the legacy cooldown breaker remains available but is off.
+    Hard limits stay outside any strategy or model.

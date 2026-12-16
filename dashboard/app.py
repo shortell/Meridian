@@ -26,6 +26,7 @@ from meridian.dashboard.data import (
     recent_prices,
 )
 from meridian.ingestion.store import OhlcvStore
+from meridian.portfolio.manager import risk_status
 
 st.set_page_config(page_title="Meridian", layout="wide")
 
@@ -76,8 +77,7 @@ with tab_paper:
         if val is None:
             st.error("A held asset has no stored price; run `meridian ingest`.")
         else:
-            breaker = ("ACTIVE until " + str(state.risk.breaker_until)
-                       if state.risk.breaker_until else "off")
+            halted = state.risk.halted_at is not None
             c = st.columns(5)
             c[0].metric("Portfolio value", f"{val.equity:,.2f} {QUOTE}",
                         pct(view.total_return, signed=True))
@@ -85,8 +85,11 @@ with tab_paper:
                         delta_color="off")
             c[2].metric("Realized P&L", f"{state.account.realized_pnl:+,.2f}")
             c[3].metric("Fees paid", f"{state.account.fees_paid:,.2f}")
-            c[4].metric("Circuit breaker", breaker, f"{state.risk.trips} trip(s)",
-                        delta_color="off")
+            c[4].metric("Risk state", "HALTED" if halted else "Normal",
+                        risk_status(state.risk) if halted else None, delta_color="off")
+            if halted:
+                st.error("The kill switch halted trading: " + risk_status(state.risk)
+                         + ". Review, then run `uv run meridian paper reset-kill-switch`.")
             if val.priced_at is not None:
                 st.caption(f"Valued at stored prices as of {val.priced_at} UTC.")
 
@@ -186,7 +189,7 @@ with tab_backtest:
                    f"{m['period'][0][:10]} to {m['period'][1][:10]} - commit "
                    f"{str(m['git_commit'])[:10]} - costs {m['config']['costs']}")
         names = list(bt.curves.columns)
-        default = [n for n in names if not n.endswith(charts.NO_BREAKER)]
+        default = [n for n in names if not charts.is_variant(n)]
         chosen = st.multiselect("Series", names, default=default)
         if chosen:
             st.altair_chart(charts.line_chart(
@@ -201,7 +204,8 @@ with tab_backtest:
         st.subheader("Performance vs benchmarks")
         cols = ["total_return", "cagr", "volatility", "sharpe", "sortino", "max_drawdown",
                 "calmar", "avg_exposure", "trades", "turnover", "fees", "win_rate",
-                "excess_cagr_vs_btc_hold", "excess_cagr_vs_market_index", "breaker_trips"]
+                "excess_cagr_vs_btc_hold", "excess_cagr_vs_market_index", "breaker_trips",
+                "kill_switch_at"]
         table = bt.metrics[[c for c in cols if c in bt.metrics.columns]]
         percent = ["total_return", "cagr", "volatility", "max_drawdown", "avg_exposure",
                    "win_rate", "excess_cagr_vs_btc_hold", "excess_cagr_vs_market_index"]

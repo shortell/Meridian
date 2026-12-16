@@ -8,6 +8,7 @@ commands behave the same regardless of the current working directory.
 from __future__ import annotations
 
 import os
+import re
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
@@ -124,6 +125,42 @@ class CostsConfig(_Model):
         return 2 * self.one_way
 
 
+class VolTargetConfig(_Model):
+    """Scale total exposure so the portfolio's estimated volatility stays near a target."""
+
+    enabled: bool = False
+    target: float = Field(default=0.40, gt=0)          # annualized
+    vol_feature: str = "vol_7d"                        # per-asset std of 1h log returns
+    corr_feature: str = "corr_btc_7d"                  # one-factor correlation estimate
+    min_exposure: float = Field(default=0.0, ge=0, le=1)
+
+
+class DrawdownScalingConfig(_Model):
+    """Shrink exposure linearly as drawdown deepens; grows back as equity recovers."""
+
+    enabled: bool = False
+    start: float = Field(default=0.10, ge=0, lt=1)     # full exposure up to this drawdown
+    end: float = Field(default=0.25, gt=0, lt=1)       # exposure reaches `floor` here
+    floor: float = Field(default=0.5, ge=0, le=1)
+    # Drawdown is measured from the highest equity in this trailing window ("" = all-time).
+    peak_window: str = "180d"
+
+    @field_validator("peak_window")
+    @classmethod
+    def _check_window(cls, value: str) -> str:
+        if value:
+            parse_duration(value)
+        return value
+
+
+class KillSwitchConfig(_Model):
+    """Hard stop: at this drawdown from the all-time peak, sell everything and halt until a
+    person resets it (``meridian paper reset-kill-switch``). Never resets by itself."""
+
+    enabled: bool = False
+    max_drawdown: float = Field(default=0.35, gt=0, lt=1)
+
+
 class PortfolioConfig(_Model):
     """Hard portfolio limits and rebalancing rules, independent of any strategy."""
 
@@ -139,9 +176,13 @@ class PortfolioConfig(_Model):
     min_trade_value: float = Field(default=10.0, ge=0)
     # With expected returns, a buy needs expected return > multiplier x round-trip cost.
     cost_gate_multiplier: float = Field(default=1.0, ge=0)
-    circuit_breaker: bool = True
+    # Legacy cooldown breaker (sell all at max_drawdown, wait, restart). Off by default.
+    circuit_breaker: bool = False
     max_drawdown: float = Field(default=0.15, gt=0, lt=1)
     breaker_cooldown: str = "7d"
+    vol_target: VolTargetConfig = Field(default_factory=VolTargetConfig)
+    drawdown_scaling: DrawdownScalingConfig = Field(default_factory=DrawdownScalingConfig)
+    kill_switch: KillSwitchConfig = Field(default_factory=KillSwitchConfig)
 
     @field_validator("breaker_cooldown")
     @classmethod
@@ -189,8 +230,17 @@ class BacktestConfig(_Model):
     # Calendar periods for walk-forward / per-period reporting (pandas offset alias).
     period: Literal["YE", "QE", "ME"] = "YE"
     record_decisions: bool = True
-    # Also run every strategy with the circuit breaker off ("<name>_no_breaker").
-    compare_without_breaker: bool = True
+    # Extra runs of every strategy with portfolio settings changed, named
+    # "<strategy>@<variant>", e.g. {"no_overlay": {"vol_target": {"enabled": false}}}.
+    variants: dict[str, dict[str, Any]] = Field(default_factory=dict)
+
+    @field_validator("variants")
+    @classmethod
+    def _check_variants(cls, value: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+        for name in value:
+            if not re.fullmatch(r"[A-Za-z0-9_-]+", name):
+                raise ValueError(f"variant name {name!r}: use letters, digits, _ or -")
+        return value
     # Parallel worker processes (0 = one per run, up to the CPU count; 1 = sequential).
     workers: int = Field(default=0, ge=0)
 

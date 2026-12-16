@@ -4,8 +4,8 @@ Colour rules (validated categorical palette, light and dark steps):
 
 * colour follows the entity, never its rank: each asset / strategy / benchmark has a fixed
   slot, so filtering never repaints the survivors;
-* a "<strategy>_no_breaker" run shares its strategy's hue and is drawn dashed (composite
-  encoding instead of a 7th hue);
+* a variant run ("<strategy>@<variant>", or the older "<strategy>_no_breaker") shares its
+  strategy's hue and is drawn dashed (composite encoding instead of a new hue);
 * signed values (returns, drawdowns) use the blue <-> red diverging pair;
 * one y-axis per chart; equity curves share a log axis (same starting capital);
 * hover tooltips everywhere; every chart has a table twin in the app.
@@ -30,7 +30,16 @@ RULE = {"light": "#c2c2c2", "dark": "#474747"}
 ASSET_SLOTS = {"BTC": 0, "ETH": 1, "SOL": 2, "BNB": 3, "XRP": 4}
 RUN_SLOTS = {"equal_weight": 0, "momentum": 1, "volatility_adjusted": 2, "btc_hold": 3,
              "equal_weight_hold": 4, "market_index": 5}
-NO_BREAKER = "_no_breaker"
+NO_BREAKER = "_no_breaker"          # variant suffix used by runs saved before variants
+VARIANT_SEP = "@"
+
+
+def base_name(name: str) -> str:
+    return name.split(VARIANT_SEP, 1)[0].removesuffix(NO_BREAKER)
+
+
+def is_variant(name: str) -> bool:
+    return base_name(name) != name
 
 
 def _mode(mode: str | None) -> str:
@@ -41,7 +50,7 @@ def entity_color(name: str, mode: str | None = None) -> str:
     m = _mode(mode)
     if name == "Cash":
         return NEUTRAL[m]
-    base = name.removesuffix(NO_BREAKER)
+    base = base_name(name)
     slot = ASSET_SLOTS.get(base, RUN_SLOTS.get(base))
     if slot is None:                       # unknown entity: neutral, never a new hue
         return NEUTRAL[m]
@@ -56,11 +65,11 @@ def line_chart(wide: pd.DataFrame, *, y_title: str, mode: str | None = None,
                log: bool = False, value_format: str = ",.0f", height: int = 320
                ) -> alt.Chart:
     """Multi-series line chart from a wide frame (index = time, one column per entity),
-    with a legend, dashed no-breaker variants and a nearest-point hover layer."""
+    with a legend, dashed variant runs and a nearest-point hover layer."""
     names = list(wide.columns)
     long = (wide.rename_axis("time").reset_index()
             .melt("time", var_name="series", value_name="value").dropna())
-    dashes = [[6, 3] if n.endswith(NO_BREAKER) else [1, 0] for n in names]
+    dashes = [[6, 3] if is_variant(n) else [1, 0] for n in names]
     legend = (alt.Legend(title=None, orient="top", columns=4, symbolType="stroke",
                          symbolStrokeWidth=2) if len(names) > 1 else None)
     if log:

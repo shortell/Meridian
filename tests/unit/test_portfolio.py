@@ -30,7 +30,8 @@ def state(weights: dict | None = None, equity=10_000.0, time=T) -> PortfolioStat
 
 
 def manager(**overrides) -> PortfolioManager:
-    return PortfolioManager(CFG.model_copy(update=overrides), COSTS)
+    return PortfolioManager(PortfolioConfig.model_validate({**CFG.model_dump(), **overrides}),
+                            COSTS)
 
 
 # ------------------------------------------------------------------ constraints
@@ -140,7 +141,7 @@ def test_min_trade_value():
 
 
 def test_circuit_breaker_trips_liquidates_and_resets_after_cooldown():
-    pm = manager()
+    pm = manager(circuit_breaker=True)
     held = dict.fromkeys(ASSETS, 0.18)
     d = pm.decide(equal(), state(held, equity=10_000))
     assert not d.breaker_active and d.trades == []

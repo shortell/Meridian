@@ -48,7 +48,7 @@ def env(tmp_path_factory):
                      "market_index": {"lookback_days": 10, "min_lookback_days": 3,
                                       "rebalance_months": 1}},
         "paper": {"portfolio": "demo", "feature_lookback_days": 25},
-        "backtest": {"workers": 1, "compare_without_breaker": True},
+        "backtest": {"workers": 1, "variants": {"breaker": {"circuit_breaker": True}}},
     }))
     settings = load_settings(cfg)
     trader = PaperTrader(settings, store)
@@ -95,7 +95,7 @@ def test_backtest_view(env):
     runs = list_backtest_runs(env["settings"])
     assert len(runs) == 1
     bt = load_backtest(runs[0])
-    assert bt.strategies == ["equal_weight", "equal_weight_no_breaker"]
+    assert bt.strategies == ["equal_weight", "equal_weight@breaker"]
     assert {"btc_hold", "equal_weight_hold", "market_index"} <= set(bt.curves.columns)
     assert (bt.curves.index.to_series().diff().dropna() == pd.Timedelta(days=1)).all()
     assert "sharpe" in bt.metrics.columns
@@ -111,6 +111,8 @@ def test_colors_follow_the_entity_not_the_rank():
     assert charts.entity_color("BTC") == charts.PALETTE["light"][0]
     assert charts.entity_color("XRP", "dark") == charts.PALETTE["dark"][4]
     assert charts.entity_color("momentum_no_breaker") == charts.entity_color("momentum")
+    assert charts.entity_color("momentum@no_overlay") == charts.entity_color("momentum")
+    assert charts.is_variant("momentum@x") and not charts.is_variant("momentum")
     assert charts.entity_color("Cash") == charts.NEUTRAL["light"]
     assert charts.entity_color("something_new") == charts.NEUTRAL["light"]
     t = pd.date_range("2024-01-01", periods=5, freq="1D", tz="UTC")
@@ -144,7 +146,7 @@ def test_app_renders_every_tab(env, monkeypatch):
     at = AppTest.from_file(str(APP), default_timeout=120).run()
     assert not at.exception, [e.value for e in at.exception]
     labels = [m.label for m in at.metric]
-    for label in ("Portfolio value", "Available cash", "Circuit breaker", "BTC/USDT"):
+    for label in ("Portfolio value", "Available cash", "Risk state", "BTC/USDT"):
         assert label in labels
     headers = [h.value for h in at.subheader]
     for h in ("Equity", "Allocation", "Open positions", "Trade history",
