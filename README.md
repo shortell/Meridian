@@ -3,12 +3,13 @@
 A modular cryptocurrency portfolio research and **paper-trading** system. The project
 specification and roadmap live in [`AGENTS.md`](AGENTS.md).
 
-**Status: Milestone 4 - Backtesting.** Meridian downloads, validates and stores OHLCV
+**Status: Milestone 5 - Paper Trading.** Meridian downloads, validates and stores OHLCV
 candles, and builds point-in-time features, forward-return targets and a volume-weighted
 market index. Three baseline strategies turn features into desired weights; a portfolio
 manager applies the risk limits and plans trades with a reason for each. A backtester
-simulates them hour by hour with fees and slippage and compares them with benchmarks.
-There is no paper broker or model yet, and the system never places orders.
+simulates them over history, and a live paper trader runs the same code every hour on
+real prices with simulated fills. There are no predictive models yet. **Meridian never
+places real orders:** it has no exchange credentials and no live broker.
 Open questions and assumptions to review are in [`docs/review-log.md`](docs/review-log.md).
 
 ---
@@ -28,6 +29,8 @@ uv run meridian features build  # features + targets + market index (~15 s)
 uv run meridian features report # correlation / PCA / IC diagnostics on research data
 uv run meridian decide --strategy momentum --at 2024-06-01T12:00 --holdings BTC=0.4
 uv run meridian backtest        # all strategies vs benchmarks, 2020-08 to 2024 (~3 min)
+uv run meridian paper run       # live paper trading, one decision per hour (Ctrl+C to stop)
+uv run meridian paper status    # paper portfolio: equity, positions, recent fills
 ```
 
 ## Data source
@@ -65,6 +68,9 @@ and `--log-level`.
 | `meridian features status` | Shows what the stored feature set contains: range, assets, features by group, targets, build commit. |
 | `meridian features report [--horizon 24h] [--start DATE] [--holdout]` | Correlated pairs, PCA and information coefficients per feature. Research period only unless `--holdout` is given (final evaluation only). |
 | `meridian backtest [--strategies ...] [--start DATE] [--end DATE] [--label X] [--no-save] [--holdout]` | Simulates the strategies (and, by default, each again with the circuit breaker off) over the research period, prints metrics and per-year returns against the benchmarks, and saves everything under `data/backtests/`. `--holdout` evaluates 2025+ instead: do that once, at the very end. |
+| `meridian paper run [--max-steps N] [--no-sync]` | Live paper trading: decides once an hour (about 75 s after each hour) on real prices, fills are simulated. Downloads new candles itself, so `meridian live` is not needed alongside it. Restart any time; missed hours are not traded retroactively. |
+| `meridian paper step [--no-sync]` | Makes the decision for the latest hour if it hasn't been made (for schedulers such as Windows Task Scheduler). |
+| `meridian paper status [--fills N]` | Paper portfolio: equity and P&L at the latest price, cash, positions with average cost and unrealized P&L, breaker state, recent fills. |
 | `meridian decide [--strategy NAME] [--at TIME] [--holdings BTC=0.3 ...] [--json]` | Shows one decision at a past hour: desired, target and post-trade weights, each trade with its reason, skipped trades and estimated cost. Starts from all cash unless `--holdings` is given. `--json` prints the full audit record. |
 
 ### Running the live collector
@@ -171,6 +177,11 @@ data/
 │   ├── targets.parquet            forward returns - FUTURE data, never a model input
 │   ├── market_index.parquet       index level, divisor and constituent weights
 │   └── manifest.json              config, data range, feature catalog, git commit
+├── paper/<portfolio>/
+│   ├── state.json                 account, risk state, last committed decision (the commit)
+│   ├── equity.parquet             equity, cash and weights at each decision
+│   ├── fills.parquet              trade ledger;  rejections.parquet
+│   └── decisions.jsonl            audit record of every decision
 └── backtests/<UTC time>_research/
     ├── manifest.json              period, config, feature-set version, git commit
     ├── metrics.parquet / .csv     one row per strategy run and benchmark
@@ -389,6 +400,48 @@ The 15% circuit breaker tripped 32-39 times and cut returns several-fold while l
 the worst drawdown only modestly. These are in-sample numbers from one bull-bear-bull
 cycle, not forecasts.
 
+## Paper trading (Milestone 5)
+
+`meridian paper run` trades the strategy in `paper.strategy` (default `equal_weight`) as
+the portfolio `paper.portfolio`, starting with 10,000 simulated USDT. About 75 seconds
+after each hour (T), it:
+
+1. downloads new 1m candles (same code as `meridian live`);
+2. computes features for hour T from the last 400 days of 1m candles, using the same code
+   as the research feature store;
+3. lets the strategy decide;
+4. lets the portfolio manager apply the limits, with its risk state (peak equity, circuit
+   breaker) loaded from disk;
+5. fills orders through the `PaperBroker` at the 1m close at T + 1 minute.
+
+Steps 3-5 use exactly the same code path as the backtester. A test checks that paper steps
+reproduce the backtest's equity and fills exactly.
+
+**Safety.**
+
+- `paper.mode` can only be `paper`.
+- The broker has no network code and no credentials.
+- A fill can never be dated before its decision.
+
+**Restarts.** Each hour's ledger rows are written first; then `state.json` is replaced
+atomically, and that write is the commit.
+
+- If the process dies in between, the uncommitted rows are rolled back on the next
+  start and the hour is redone, so trades are never counted twice.
+- Hours missed while stopped are not traded retroactively: the trader acts on the latest
+  hour only.
+- Momentum's weekly picks are rebuilt after a restart by replaying earlier hours.
+
+**Stale data.** If the latest hour's candles aren't available (exchange or network
+outage), no decision is made, and the next step tries again.
+
+**Switching strategy** requires a new `paper.portfolio` name; the trader refuses to
+continue a portfolio under a different strategy.
+
+`paper.feature_lookback_days` (400) must cover the 7-day feature windows *and* the
+market index's 90-day volume lookback before the last two quarterly rebalances
+(at least about 200 days).
+
 ## Querying with DuckDB
 
 Views: `ohlcv` (processed, use this for research), `raw_ohlcv`, `collection_log` and
@@ -478,7 +531,10 @@ Unit tests cover:
   trade ledger; flat prices losing exactly the costs; results up to T unchanged when all
   data after T is altered; rejected orders when a fill price is missing; the circuit
   breaker in a simulated crash; benchmarks; metrics on known curves; walk-forward splits;
-  and the `backtest` CLI including the hold-out guard.
+  and the `backtest` CLI including the hold-out guard;
+- paper trading: steps reproduce the backtest exactly; idempotent steps; missed hours not
+  traded; restart with a stateful strategy matching an uninterrupted run; crash rollback;
+  stale data; the strategy-switch guard; paper-only guards; and the `paper` CLI.
 
 Integration tests download three hours of real 1m data for all five assets and check:
 
@@ -519,6 +575,6 @@ Integration tests download three hours of real 1m data for all five assets and c
 2. **Feature pipeline** (done)
 3. **Baseline strategies and portfolio constraints** (done)
 4. **Backtesting engine, metrics and benchmarks** (done)
-5. Paper broker and live paper-trading loop
+5. **Paper broker and live paper-trading loop** (done)
 6. Streamlit dashboard
 7. Predictive models (linear and LightGBM, walk-forward evaluation, MLflow)

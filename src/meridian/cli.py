@@ -10,6 +10,7 @@ Commands:
     features  build | status | report on the feature and target tables
     decide    show one strategy decision (targets, trades, reasons) at a past time
     backtest  simulate strategies over history and compare them with benchmarks
+    paper     live paper trading: run | step | status (simulated fills only)
 """
 
 from __future__ import annotations
@@ -391,6 +392,81 @@ def cmd_backtest(app: App, args: argparse.Namespace) -> int:
     return 0
 
 
+# ------------------------------------------------------------------------------ paper
+def _paper_trader(app: App, sync: bool):
+    from meridian.ingestion.live import LiveCollector
+    from meridian.paper import PaperTrader
+
+    sync_fn = None
+    if sync and app.settings.paper.sync_data:
+        collector = LiveCollector(app.settings, app.make_source(), raw=app.raw,
+                                  processed=app.processed, log=app.log, lock=app.lock,
+                                  timeframes=[app.settings.features.base_timeframe])
+        sync_fn = lambda: collector.run_cycle(collector.timeframes)  # noqa: E731
+    return PaperTrader(app.settings, app.processed, sync=sync_fn)
+
+
+def cmd_paper_run(app: App, args: argparse.Namespace) -> int:
+    trader = _paper_trader(app, sync=not args.no_sync)
+    print(f"Paper trading {app.settings.paper.strategy!r} as portfolio "
+          f"{app.settings.paper.portfolio!r} (simulated fills only). Ctrl+C to stop.")
+    try:
+        trader.run(max_steps=args.max_steps)
+    except KeyboardInterrupt:
+        print("\nStopped.")
+    return 0
+
+
+def cmd_paper_step(app: App, args: argparse.Namespace) -> int:
+    result = _paper_trader(app, sync=not args.no_sync).step()
+    print(f"{result.decision_time:%Y-%m-%d %H:%M} UTC: {result.status} {result.message}")
+    for f in result.fills:
+        print(f"  {f.side.upper():4} {f.asset:<4} {f.quantity:.6f} @ {f.price:,.4f} "
+              f"= {f.notional:,.2f} (fee {f.fee:.2f}, {f.reason})")
+    for r in result.rejections:
+        print(f"  REJECTED {r.side} {r.asset}: {r.reason}")
+    return 0 if result.status != "stale_data" else 1
+
+
+def cmd_paper_status(app: App, args: argparse.Namespace) -> int:
+    from meridian.paper import PaperStore
+
+    settings = app.settings
+    store = PaperStore(settings.paths.paper_dir / settings.paper.portfolio)
+    if not store.exists():
+        print(f"No paper portfolio {settings.paper.portfolio!r} yet. "
+              "Run `meridian paper step` or `meridian paper run`.")
+        return 1
+    from meridian.paper.valuation import latest_prices, value_account
+
+    state = store.load()
+    acct = state.account
+    try:
+        val = value_account(acct, latest_prices(app.processed, settings, acct.positions))
+    except ValueError as exc:
+        print(f"error: cannot value the portfolio: {exc}", file=sys.stderr)
+        return 2
+    equity = val.equity
+    pnl = equity - state.initial_capital
+    print(f"Portfolio {state.name!r} ({state.strategy}, paper) created {state.created_at}")
+    breaker = (f"ACTIVE until {state.risk.breaker_until}" if state.risk.breaker_until
+               else "off")
+    print(f"Last decision: {state.last_decision_time}   circuit breaker: {breaker} "
+          f"(trips {state.risk.trips})")
+    print(f"Equity {equity:,.2f} {settings.exchange.quote_currency} "
+          f"({pnl:+,.2f}, {pnl / state.initial_capital:+.2%})   cash {acct.cash:,.2f} "
+          f"({acct.cash / equity:.1%})   fees paid {acct.fees_paid:,.2f}   "
+          f"realized P&L {acct.realized_pnl:+,.2f}")
+    if len(val.positions):
+        print(val.positions.round(4).to_string())
+    fills = store.fills()
+    if len(fills):
+        print(f"\nLast {min(args.fills, len(fills))} of {len(fills)} fills:")
+        cols = ["time", "side", "asset", "quantity", "price", "notional", "fee", "reason"]
+        print(fills[cols].tail(args.fills).to_string(index=False))
+    return 0
+
+
 # ------------------------------------------------------------------------------ parser
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="meridian", description=__doc__,
@@ -471,6 +547,19 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-save", action="store_true", help="print results only")
     p.set_defaults(func=cmd_backtest)
 
+    p = sub.add_parser("paper", help="live paper trading (simulated fills only)")
+    psub = p.add_subparsers(dest="paper_command", required=True)
+    pp = psub.add_parser("run", help="decide every hour until stopped")
+    pp.add_argument("--max-steps", type=int, help="stop after N hourly steps")
+    pp.add_argument("--no-sync", action="store_true", help="don't download new candles")
+    pp.set_defaults(func=cmd_paper_run)
+    pp = psub.add_parser("step", help="make the decision for the latest hour, if not done")
+    pp.add_argument("--no-sync", action="store_true", help="don't download new candles")
+    pp.set_defaults(func=cmd_paper_step)
+    pp = psub.add_parser("status", help="show the paper portfolio")
+    pp.add_argument("--fills", type=int, default=10, help="show the last N fills")
+    pp.set_defaults(func=cmd_paper_status)
+
     return parser
 
 
@@ -482,7 +571,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"error: could not load settings: {exc}", file=sys.stderr)
         return 2
     level = args.log_level or settings.logging.level
-    logged = ("ingest", "live", "process", "features", "backtest")
+    logged = ("ingest", "live", "process", "features", "backtest", "paper")
     log_dir = settings.paths.log_dir if args.command in logged else None
     configure_logging(level, log_dir, name=args.command)
     app = App.from_settings(settings)

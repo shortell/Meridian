@@ -103,6 +103,14 @@ backtest:
   compare_without_breaker: true  # also run each strategy with the breaker off
   workers: 0                 # parallel processes; 0 = auto, 1 = sequential
 
+paper:
+  mode: paper                # the only allowed value: there is no real-money broker
+  portfolio: default         # state lives in data/paper/<portfolio>/
+  strategy: equal_weight     # equal_weight | momentum | volatility_adjusted
+  feature_lookback_days: 400 # trailing 1m history used for each hour's features
+  sync_data: true            # download new candles before each decision
+  extra_delay_seconds: 5     # wait after the fill candle closes (plus the 10 s grace)
+
 paths:
   data_root: ../data
 

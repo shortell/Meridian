@@ -202,6 +202,21 @@ class BacktestConfig(_Model):
         return to_utc_timestamp(value).to_pydatetime()
 
 
+class PaperConfig(_Model):
+    """Live paper trading. ``mode`` can only be ``paper``: the MVP has no real broker."""
+
+    mode: Literal["paper"] = "paper"
+    portfolio: str = Field(default="default", pattern=r"^[A-Za-z0-9_-]+$")
+    strategy: Literal["equal_weight", "momentum", "volatility_adjusted"] = "equal_weight"
+    # Trailing 1m history used to compute features each hour (must cover the 7d windows
+    # and the market index's rebalance lookback; see README).
+    feature_lookback_days: int = Field(default=400, ge=1)
+    # Download new candles before each decision (no separate `meridian live` needed).
+    sync_data: bool = True
+    # Extra wait after the fill candle closes, on top of the ingestion grace period.
+    extra_delay_seconds: int = Field(default=5, ge=0)
+
+
 class LiveConfig(_Model):
     lock_timeout_seconds: float = Field(default=30.0, ge=0)
 
@@ -245,6 +260,10 @@ class PathsConfig(_Model):
     def backtests_dir(self) -> Path:
         return self.data_root / "backtests"
 
+    @property
+    def paper_dir(self) -> Path:
+        return self.data_root / "paper"
+
 
 class LoggingConfig(_Model):
     level: str = "INFO"
@@ -261,6 +280,7 @@ class Settings(_Model):
     strategies: StrategiesConfig = Field(default_factory=StrategiesConfig)
     execution: ExecutionConfig = Field(default_factory=ExecutionConfig)
     backtest: BacktestConfig = Field(default_factory=BacktestConfig)
+    paper: PaperConfig = Field(default_factory=PaperConfig)
     paths: PathsConfig
     logging: LoggingConfig = Field(default_factory=LoggingConfig)
 

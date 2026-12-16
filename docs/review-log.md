@@ -96,3 +96,44 @@ keep unless you object; **[finding]** = a result you should know about.
 13. **[finding] Runtime:** 6 backtests over 38,600 hours each take about 2.5 minutes when
     run in parallel (`backtest.workers: 0` = auto). That's down from 8 minutes for 3,
     after removing per-hour pandas overhead.
+
+---
+
+## Milestone 5 - Paper broker and live paper trading
+
+14. **[default] One code path.** The backtester and the paper trader both run
+    strategy -> portfolio manager -> `execute_decision` -> `PaperBroker` -> the execution
+    simulator. A test checks that 7 paper steps reproduce the backtest's equity and fills
+    exactly.
+15. **[default] Timing.** Hour T is decided about 75 s after T: the fill candle closes at
+    T + 1 min, then there's the 10 s ingestion grace and a 5 s extra delay
+    (`paper.extra_delay_seconds`). The fill uses the 1m close at T + 1 min, as in the
+    backtest.
+16. **[default] Missed hours are not traded retroactively.** After downtime the trader acts
+    on the latest hour only (realistic: you can't trade the past). Equity rows exist only
+    for hours that were decided.
+17. **[default] Features are recomputed each hour from the last 400 days of 1m data**
+    (`paper.feature_lookback_days`), not read from the research feature store. That keeps
+    live features independent of when you last ran `features build`. It costs about 6 s
+    an hour and gives identical values (tested), as long as the window covers about 200
+    days (index rebalance lookback).
+18. **[default] The paper trader syncs data itself** (`paper.sync_data: true`), so you
+    only run one process. Running `meridian live` as well is safe (shared writer lock) but
+    unnecessary.
+19. **[default] Stateful strategies are rebuilt on restart** by replaying the window's
+    earlier snapshots. Momentum's picks therefore survive restarts without being saved.
+20. **[default] Crash safety.**
+    - Ledger rows are appended first; the atomic replacement of `state.json` is the commit.
+    - Uncommitted rows are rolled back on load.
+    - Rejections now record their decision time, as fills do, so rollback treats them the
+      same way.
+21. **[open] Your `default` paper portfolio has not been started.** Starting it fixes its
+    start date and strategy (`equal_weight` by default). I tested on a throwaway
+    portfolio, then deleted it. Pick the strategy and run `uv run meridian paper run` when
+    you're ready. Note the breaker findings above: `portfolio.circuit_breaker` applies to
+    paper trading too.
+22. **[default] Valuation in `paper status`** uses the latest stored 1m close for each held
+    coin, so it's only as fresh as the last sync.
+23. **[finding] Live check:** one real step at 2026-12-16 00:00 UTC synced, computed
+    features, decided and filled 5 buys at the 00:01 price in 7.6 s. The first hour put
+    50% to work (the turnover cap), 10% per coin.
