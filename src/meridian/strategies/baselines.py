@@ -1,17 +1,19 @@
 """Baseline strategies: equal-weight, momentum and volatility-adjusted (inverse volatility).
 
-These are benchmarks for later models, not expected winners. Each is a pure function of
-one snapshot.
+These are benchmarks for later models, not expected winners. Equal-weight and
+volatility-adjusted are pure functions of one snapshot; momentum also remembers its last
+weekly picks (state built only from earlier snapshots). Create a fresh instance per run.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import numpy as np
 import pandas as pd
 
 from meridian.config import MomentumConfig, Settings, VolatilityConfig
+from meridian.ingestion.schema import parse_duration
 from meridian.strategies.base import Snapshot, Strategy, StrategyOutput
 
 # A bar is tradeable at decision time if its latest 1h return exists (complete bar).
@@ -38,28 +40,65 @@ class EqualWeight:
         return StrategyOutput(weights=weights, unknown=unknown)
 
 
-@dataclass(frozen=True)
+# Re-rank schedules are anchored to a Monday 00:00 UTC.
+RERANK_ANCHOR = pd.Timestamp("2020-01-06", tz="UTC")
+
+
+@dataclass
 class Momentum:
-    cfg: MomentumConfig = MomentumConfig()
+    """Top-k by momentum score, re-ranked on a fixed schedule (weekly by default).
+
+    Between re-ranks the strategy keeps its previous picks, so the portfolio manager only
+    corrects drift. The picks are state built from past snapshots only. If a scheduled
+    re-rank cannot run (a score is missing), it runs at the next hour that has all scores.
+    """
+
+    cfg: MomentumConfig = field(default_factory=MomentumConfig)
     name: str = "momentum"
+    picks: tuple[str, ...] | None = field(default=None, init=False)
+    last_rank: pd.Timestamp | None = field(default=None, init=False)
+
+    def reset(self) -> None:
+        """Forget the picks (called at the start of every backtest run)."""
+        self.picks = None
+        self.last_rank = None
+
+    def _due(self, time: pd.Timestamp) -> bool:
+        if self.picks is None or self.last_rank is None:
+            return True
+        period = parse_duration(self.cfg.rerank_every)
+        # Due once a schedule point has passed since the last ranking.
+        last_slot = (self.last_rank - RERANK_ANCHOR) // period
+        return (time - RERANK_ANCHOR) // period > last_slot
 
     def decide(self, snapshot: Snapshot) -> StrategyOutput:
         feat = self.cfg.score_feature
         known, unknown = _split_known(snapshot, [feat])
-        if unknown:
-            # Ranking needs every asset's score; without them, freeze everything.
-            return StrategyOutput(weights=pd.Series(dtype="float64"),
-                                  unknown=tuple(sorted(snapshot.features.index)),
-                                  notes={"reason": f"missing {feat} for {', '.join(unknown)}"})
-        score = known[feat].sort_values(ascending=False, kind="stable")
-        chosen = score.head(self.cfg.top_k)
-        if self.cfg.require_positive:
-            chosen = chosen[chosen > 0]
-        weights = pd.Series(0.0, index=known.index)
-        if len(chosen):
-            weights[chosen.index] = 1.0 / self.cfg.top_k   # unfilled slots stay in cash
-        return StrategyOutput(weights=weights, notes={
-            "ranking": ", ".join(f"{a}={v:+.4f}" for a, v in score.items())})
+        notes: dict[str, str] = {}
+        if self._due(snapshot.time):
+            if unknown:
+                # Ranking needs every score; keep the old picks (or wait) and retry hourly.
+                if self.picks is None:
+                    return StrategyOutput(
+                        weights=pd.Series(dtype="float64"),
+                        unknown=tuple(sorted(snapshot.features.index)),
+                        notes={"reason": f"missing {feat} for {', '.join(unknown)}"})
+                notes["rerank"] = f"postponed: missing {feat} for {', '.join(unknown)}"
+            else:
+                score = known[feat].sort_values(ascending=False, kind="stable")
+                chosen = score.head(self.cfg.top_k)
+                if self.cfg.require_positive:
+                    chosen = chosen[chosen > 0]
+                self.picks = tuple(chosen.index)
+                self.last_rank = snapshot.time
+                notes["ranking"] = ", ".join(f"{a}={v:+.4f}" for a, v in score.items())
+        # Hold the picks. Scores only matter when ranking; holding needs only a tradeable
+        # price, so only assets without one this hour are frozen.
+        tradeable, frozen = _split_known(snapshot, [])
+        held = [a for a in self.picks if a in tradeable.index]
+        weights = pd.Series(0.0, index=list(tradeable.index))
+        weights[held] = 1.0 / self.cfg.top_k            # unfilled slots stay in cash
+        return StrategyOutput(weights=weights, unknown=frozen, notes=notes)
 
 
 @dataclass(frozen=True)

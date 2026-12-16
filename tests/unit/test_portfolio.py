@@ -169,3 +169,11 @@ def test_state_validation():
         state({"BTC": 0.7, "ETH": 0.4})
     with pytest.raises(ValueError):
         state({"BTC": -0.1})
+
+
+def test_circuit_breaker_can_be_disabled():
+    pm = manager(circuit_breaker=False)
+    held = dict.fromkeys(ASSETS, 0.18)
+    pm.decide(equal(), state(held, equity=10_000))
+    d = pm.decide(equal(), state(held, equity=5_000, time=T + H))       # -50%
+    assert not d.breaker_active and d.drawdown == pytest.approx(0.5) and pm.risk.trips == 0

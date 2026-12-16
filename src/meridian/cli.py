@@ -9,6 +9,7 @@ Commands:
     query     run a SQL query against the DuckDB views
     features  build | status | report on the feature and target tables
     decide    show one strategy decision (targets, trades, reasons) at a past time
+    backtest  simulate strategies over history and compare them with benchmarks
 """
 
 from __future__ import annotations
@@ -320,6 +321,76 @@ def cmd_decide(app: App, args: argparse.Namespace) -> int:
     return 0
 
 
+# --------------------------------------------------------------------------- backtest
+def _fmt_metrics(metrics: pd.DataFrame) -> str:
+    cols = {"total_return": "total", "cagr": "CAGR", "volatility": "vol", "sharpe": "Sharpe",
+            "sortino": "Sortino", "max_drawdown": "maxDD", "calmar": "Calmar",
+            "avg_exposure": "exposure", "trades": "trades", "turnover": "turnover/yr",
+            "fees": "fees", "win_rate": "win%", "excess_cagr_vs_btc_hold": "vs BTC",
+            "excess_cagr_vs_market_index": "vs index", "breaker_trips": "breaker"}
+    pct = {"total", "CAGR", "vol", "maxDD", "exposure", "win%", "vs BTC", "vs index"}
+    table = metrics[[c for c in cols if c in metrics.columns]].rename(columns=cols)
+    out = pd.DataFrame(index=table.index)
+    for col in table.columns:
+        values = pd.to_numeric(table[col], errors="coerce")
+        if col in pct:
+            spec = "+.1%" if col.startswith("vs") else ".1%"
+            out[col] = values.map(lambda v, spec=spec: "" if pd.isna(v) else format(v, spec))
+        elif col in ("trades", "breaker"):
+            out[col] = values.map(lambda v: "" if pd.isna(v) else f"{int(v):,}")
+        elif col == "fees":
+            out[col] = values.map(lambda v: "" if pd.isna(v) else f"{v:,.0f}")
+        else:
+            out[col] = values.map(lambda v: "" if pd.isna(v) else f"{v:.2f}")
+    return out.to_string()
+
+
+def cmd_backtest(app: App, args: argparse.Namespace) -> int:
+    from meridian.backtesting import load_market_data
+    from meridian.backtesting.run import load_index_level, run_strategies, save_run
+    from meridian.features.build import load_features
+
+    settings = app.settings
+    holdout_start = pd.Timestamp(settings.features.holdout_start)
+    if args.holdout:
+        print("WARNING: evaluating the HOLD-OUT period. Do this once, at the end; anything "
+              "changed after seeing these results invalidates the hold-out.", file=sys.stderr)
+    try:
+        features = load_features(settings, include_holdout=args.holdout)
+    except FileNotFoundError as exc:
+        print(exc)
+        return 1
+    start = to_utc_timestamp(args.start) if args.start else (
+        holdout_start if args.holdout else
+        (pd.Timestamp(settings.backtest.start) if settings.backtest.start else None))
+    end = to_utc_timestamp(args.end) if args.end else None
+    if not args.holdout:
+        if start is not None and start >= holdout_start:
+            raise ValueError("research backtests must start before the hold-out "
+                             f"({holdout_start:%Y-%m-%d}); use --holdout for the final test")
+        end = min(end, holdout_start) if end is not None else holdout_start
+    assets = sorted(features["asset"].unique())
+    print(f"Loading prices for {', '.join(assets)} ...")
+    market = load_market_data(app.processed, settings, assets)
+    run = run_strategies(settings, args.strategies, features, market,
+                         index_level=load_index_level(settings), start=start, end=end,
+                         holdout=args.holdout)
+    print(f"\n{'HOLD-OUT' if run.holdout else 'Research'} backtest "
+          f"{run.start:%Y-%m-%d %H:%M} -> {run.end:%Y-%m-%d %H:%M} UTC, "
+          f"capital {settings.portfolio.initial_capital:,.0f}, costs "
+          f"{settings.costs.one_way:.2%} per trade ({run.seconds:.0f}s)\n")
+    print(_fmt_metrics(run.metrics))
+    if len(run.periods):
+        table = run.periods.pivot(index="period", columns="name", values="return")
+        order = [*run.results, *run.benchmarks.columns]
+        table = table[[c for c in order if c in table.columns]]
+        print("\nReturn by period:")
+        print(table.map(lambda v: "" if pd.isna(v) else f"{v:+.1%}").to_string())
+    if not args.no_save:
+        print(f"\nSaved to {save_run(run, settings, args.label or '')}")
+    return 0
+
+
 # ------------------------------------------------------------------------------ parser
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="meridian", description=__doc__,
@@ -387,6 +458,19 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--holdout", action="store_true", help="allow hold-out times")
     p.add_argument("--json", action="store_true", help="print the full audit record")
     p.set_defaults(func=cmd_decide)
+
+    p = sub.add_parser("backtest", help="simulate strategies over history vs benchmarks")
+    p.add_argument("--strategies", nargs="+",
+                   default=["equal_weight", "momentum", "volatility_adjusted"],
+                   choices=("equal_weight", "momentum", "volatility_adjusted"))
+    p.add_argument("--start", help="first decision time (UTC); default: config / data start")
+    p.add_argument("--end", help="end (exclusive, UTC); research runs stop at the hold-out")
+    p.add_argument("--holdout", action="store_true",
+                   help="evaluate the hold-out period (final, one-time evaluation)")
+    p.add_argument("--label", help="suffix for the results folder name")
+    p.add_argument("--no-save", action="store_true", help="print results only")
+    p.set_defaults(func=cmd_backtest)
+
     return parser
 
 
@@ -398,8 +482,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"error: could not load settings: {exc}", file=sys.stderr)
         return 2
     level = args.log_level or settings.logging.level
-    log_dir = (settings.paths.log_dir
-               if args.command in ("ingest", "live", "process", "features") else None)
+    logged = ("ingest", "live", "process", "features", "backtest")
+    log_dir = settings.paths.log_dir if args.command in logged else None
     configure_logging(level, log_dir, name=args.command)
     app = App.from_settings(settings)
     try:

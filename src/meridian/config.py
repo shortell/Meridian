@@ -139,6 +139,7 @@ class PortfolioConfig(_Model):
     min_trade_value: float = Field(default=10.0, ge=0)
     # With expected returns, a buy needs expected return > multiplier x round-trip cost.
     cost_gate_multiplier: float = Field(default=1.0, ge=0)
+    circuit_breaker: bool = True
     max_drawdown: float = Field(default=0.15, gt=0, lt=1)
     breaker_cooldown: str = "7d"
 
@@ -157,6 +158,14 @@ class MomentumConfig(_Model):
     score_feature: str = "ret_7d"
     top_k: int = Field(default=3, ge=1)
     require_positive: bool = True     # absolute-momentum filter: hold cash otherwise
+    # Re-rank on this schedule (anchored to Monday 00:00 UTC); hold the picks in between.
+    rerank_every: str = "7d"
+
+    @field_validator("rerank_every")
+    @classmethod
+    def _check_rerank(cls, value: str) -> str:
+        parse_duration(value)
+        return value
 
 
 class VolatilityConfig(_Model):
@@ -166,6 +175,31 @@ class VolatilityConfig(_Model):
 class StrategiesConfig(_Model):
     momentum: MomentumConfig = Field(default_factory=MomentumConfig)
     volatility_adjusted: VolatilityConfig = Field(default_factory=VolatilityConfig)
+
+
+class ExecutionConfig(_Model):
+    # Orders decided at time T fill at the price this many minutes later: the close of the
+    # 1m candle ending at T + delay (0 = the open of the candle starting at T).
+    fill_delay_minutes: int = Field(default=1, ge=0, le=59)
+
+
+class BacktestConfig(_Model):
+    # First decision time; null = first feature row. Research runs end at the hold-out start.
+    start: datetime | None = None
+    # Calendar periods for walk-forward / per-period reporting (pandas offset alias).
+    period: Literal["YE", "QE", "ME"] = "YE"
+    record_decisions: bool = True
+    # Also run every strategy with the circuit breaker off ("<name>_no_breaker").
+    compare_without_breaker: bool = True
+    # Parallel worker processes (0 = one per run, up to the CPU count; 1 = sequential).
+    workers: int = Field(default=0, ge=0)
+
+    @field_validator("start", mode="before")
+    @classmethod
+    def _parse_start(cls, value: Any) -> Any:
+        if value is None or value == "":
+            return None
+        return to_utc_timestamp(value).to_pydatetime()
 
 
 class LiveConfig(_Model):
@@ -207,6 +241,10 @@ class PathsConfig(_Model):
     def features_dir(self) -> Path:
         return self.data_root / "features"
 
+    @property
+    def backtests_dir(self) -> Path:
+        return self.data_root / "backtests"
+
 
 class LoggingConfig(_Model):
     level: str = "INFO"
@@ -221,6 +259,8 @@ class Settings(_Model):
     costs: CostsConfig = Field(default_factory=CostsConfig)
     portfolio: PortfolioConfig = Field(default_factory=PortfolioConfig)
     strategies: StrategiesConfig = Field(default_factory=StrategiesConfig)
+    execution: ExecutionConfig = Field(default_factory=ExecutionConfig)
+    backtest: BacktestConfig = Field(default_factory=BacktestConfig)
     paths: PathsConfig
     logging: LoggingConfig = Field(default_factory=LoggingConfig)
 

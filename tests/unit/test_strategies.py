@@ -111,3 +111,41 @@ def test_build_strategy(tmp_path):
     assert build_strategy("momentum", settings).cfg.top_k == 3
     with pytest.raises(ValueError, match="unknown strategy"):
         build_strategy("magic", settings)
+
+
+def _weekly_snap(time, scores):
+    return Snapshot(time=pd.Timestamp(time, tz="UTC"), features=pd.DataFrame(
+        {"ret_1h": [0.0] * 5, "ret_7d": scores}, index=ASSETS))
+
+
+def test_momentum_reranks_weekly_and_holds_picks_in_between():
+    m = Momentum(MomentumConfig(top_k=2))                     # weekly by default
+    up = [0.05, 0.10, -0.02, 0.01, 0.20]                      # XRP, ETH lead
+    flipped = [0.30, 0.01, 0.40, -0.1, -0.2]                  # SOL, BTC lead
+    out = m.decide(_weekly_snap("2024-03-06 10:00", up))      # Wednesday: first call ranks
+    assert set(out.weights[out.weights > 0].index) == {"XRP", "ETH"} and "ranking" in out.notes
+    out = m.decide(_weekly_snap("2024-03-10 23:00", flipped))  # Sunday: hold
+    assert set(out.weights[out.weights > 0].index) == {"XRP", "ETH"} and not out.notes
+    out = m.decide(_weekly_snap("2024-03-11 00:00", flipped))  # Monday 00:00: re-rank
+    assert set(out.weights[out.weights > 0].index) == {"SOL", "BTC"}
+    m.reset()
+    assert m.picks is None
+
+
+def test_momentum_postpones_rerank_when_a_score_is_missing():
+    m = Momentum(MomentumConfig(top_k=1))
+    m.decide(_weekly_snap("2024-03-08 00:00", [0.1, 0.0, 0.0, 0.0, 0.0]))         # BTC
+    out = m.decide(_weekly_snap("2024-03-11 00:00", [0.0, np.nan, 0.5, 0.0, 0.0]))
+    assert "postponed" in out.notes["rerank"]
+    assert out.weights.idxmax() == "BTC" and out.unknown == ()  # ETH tradeable, unscored
+    out = m.decide(_weekly_snap("2024-03-11 01:00", [0.0, 0.0, 0.5, 0.0, 0.0]))
+    assert out.weights.idxmax() == "SOL"                         # catches up next hour
+    out = m.decide(_weekly_snap("2024-03-11 02:00", [0.9, 0.0, 0.5, 0.0, 0.0]))
+    assert out.weights.idxmax() == "SOL"                         # then waits a week
+
+
+def test_momentum_hourly_rerank_option():
+    m = Momentum(MomentumConfig(top_k=1, rerank_every="1h"))
+    m.decide(_weekly_snap("2024-03-08 00:00", [0.1, 0.0, 0.0, 0.0, 0.0]))
+    out = m.decide(_weekly_snap("2024-03-08 01:00", [0.0, 0.2, 0.0, 0.0, 0.0]))
+    assert out.weights.idxmax() == "ETH"

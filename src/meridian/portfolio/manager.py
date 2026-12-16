@@ -171,6 +171,8 @@ class PortfolioManager:
             r.peak_equity = equity
         r.peak_equity = max(r.peak_equity or equity, equity)
         drawdown = 1.0 - equity / r.peak_equity
+        if not self.cfg.circuit_breaker:
+            return drawdown, False
         if r.breaker_until is None and drawdown >= self.cfg.max_drawdown - EPS:
             r.breaker_until = time + self.cfg.cooldown
             r.trips += 1

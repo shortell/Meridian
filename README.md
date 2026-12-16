@@ -3,11 +3,13 @@
 A modular cryptocurrency portfolio research and **paper-trading** system. The project
 specification and roadmap live in [`AGENTS.md`](AGENTS.md).
 
-**Status: Milestone 3 - Baseline Strategies and Portfolio Rules.** Meridian downloads,
-validates and stores OHLCV candles, and builds point-in-time features, forward-return targets
-and a volume-weighted market index. Three baseline strategies turn features into desired
-weights; a portfolio manager applies the risk limits and plans trades with a reason for each.
-There is no backtester, broker or model yet, and the system never places orders.
+**Status: Milestone 4 - Backtesting.** Meridian downloads, validates and stores OHLCV
+candles, and builds point-in-time features, forward-return targets and a volume-weighted
+market index. Three baseline strategies turn features into desired weights; a portfolio
+manager applies the risk limits and plans trades with a reason for each. A backtester
+simulates them hour by hour with fees and slippage and compares them with benchmarks.
+There is no paper broker or model yet, and the system never places orders.
+Open questions and assumptions to review are in [`docs/review-log.md`](docs/review-log.md).
 
 ---
 
@@ -25,6 +27,7 @@ uv run meridian live            # keep collecting new candles (Ctrl+C to stop)
 uv run meridian features build  # features + targets + market index (~15 s)
 uv run meridian features report # correlation / PCA / IC diagnostics on research data
 uv run meridian decide --strategy momentum --at 2024-06-01T12:00 --holdings BTC=0.4
+uv run meridian backtest        # all strategies vs benchmarks, 2020-08 to 2024 (~3 min)
 ```
 
 ## Data source
@@ -61,6 +64,7 @@ and `--log-level`.
 | `meridian features build [--assets ...]` | Rebuilds the feature, target and market-index tables from stored 1m candles (full rebuild, about 15 s). |
 | `meridian features status` | Shows what the stored feature set contains: range, assets, features by group, targets, build commit. |
 | `meridian features report [--horizon 24h] [--start DATE] [--holdout]` | Correlated pairs, PCA and information coefficients per feature. Research period only unless `--holdout` is given (final evaluation only). |
+| `meridian backtest [--strategies ...] [--start DATE] [--end DATE] [--label X] [--no-save] [--holdout]` | Simulates the strategies (and, by default, each again with the circuit breaker off) over the research period, prints metrics and per-year returns against the benchmarks, and saves everything under `data/backtests/`. `--holdout` evaluates 2025+ instead: do that once, at the very end. |
 | `meridian decide [--strategy NAME] [--at TIME] [--holdings BTC=0.3 ...] [--json]` | Shows one decision at a past hour: desired, target and post-trade weights, each trade with its reason, skipped trades and estimated cost. Starts from all cash unless `--holdings` is given. `--json` prints the full audit record. |
 
 ### Running the live collector
@@ -157,16 +161,23 @@ Source layout (`src/meridian/`):
 data/
 ├── raw/ohlcv/exchange=binance/timeframe=1m/symbol=BTC-USDT/month=2024-01/part.parquet
 ├── processed/ohlcv/...            same layout, validated candles, no fetch metadata
-└── meta/
-    ├── collection_log.jsonl       audit log: runs, per-series results, conflicts, errors
-    ├── validation_issues.parquet  latest `meridian validate` report
-    ├── collector.lock             single-writer lock
-    └── logs/<command>.log         rotating text logs (UTC)
-└── features/1h/
-    ├── features.parquet           one row per (time, asset); time = decision time (bar close)
-    ├── targets.parquet            forward returns - FUTURE data, never a model input
-    ├── market_index.parquet       index level, divisor and constituent weights
-    └── manifest.json              config, data range, feature catalog, git commit
+├── meta/
+│   ├── collection_log.jsonl       audit log: runs, per-series results, conflicts, errors
+│   ├── validation_issues.parquet  latest `meridian validate` report
+│   ├── collector.lock             single-writer lock
+│   └── logs/<command>.log         rotating text logs (UTC)
+├── features/1h/
+│   ├── features.parquet           one row per (time, asset); time = decision time (bar close)
+│   ├── targets.parquet            forward returns - FUTURE data, never a model input
+│   ├── market_index.parquet       index level, divisor and constituent weights
+│   └── manifest.json              config, data range, feature catalog, git commit
+└── backtests/<UTC time>_research/
+    ├── manifest.json              period, config, feature-set version, git commit
+    ├── metrics.parquet / .csv     one row per strategy run and benchmark
+    ├── periods.parquet            per-year return, Sharpe and drawdown
+    ├── benchmarks.parquet         benchmark equity curves
+    └── <strategy>/                equity.parquet, fills.parquet (trade ledger),
+                                   rejections.parquet, decisions.jsonl.gz (audit trail)
 ```
 
 Columns: `timestamp, open, high, low, close, volume, quote_volume, trade_count,
@@ -295,8 +306,12 @@ it knows nothing about cash reserves, caps or costs.
 
 If a strategy cannot evaluate an asset (a required feature is blank, for example after an
 exchange outage), it reports the asset as *unknown*. The portfolio manager then holds that
-position unchanged rather than selling it. Momentum needs every score to rank, so one
-missing score freezes the whole book for that hour.
+position unchanged rather than selling it.
+
+Momentum re-ranks once a week (Monday 00:00 UTC, `rerank_every`) and holds its picks in
+between, so the portfolio manager only corrects drift. If a scheduled re-rank finds a
+missing score, it retries each hour until all scores are present. Momentum is the only
+strategy with state (its picks); the backtester resets it before every run.
 
 **Portfolio manager** (`src/meridian/portfolio/manager.py`) is independent of the
 strategy. Each hour it:
@@ -320,6 +335,59 @@ strategy. Each hour it:
 So a decision does not imply a trade. Every decision produces an audit record of inputs,
 targets, trades and skipped trades, each with a reason. All limits are in the `portfolio`,
 `costs` and `strategies` sections of `config/settings.yaml`.
+
+## Backtesting (Milestone 4)
+
+`meridian backtest` replays every research hour (2020-08-11 to 2024-12-31) for each
+strategy:
+
+1. value the account at the last price at hour T;
+2. the strategy decides from the features at T;
+3. the portfolio manager plans trades;
+4. orders fill through the execution simulator at the **1m close one minute after T**,
+   sells first. They never fill at the price the decision was based on, and a missing
+   fill price rejects the order rather than using an old price.
+
+The execution simulator (`src/meridian/execution/`) charges 0.05% slippage on the price
+and a 0.40% fee on the filled value. It tracks average cost and realized P&L, and will be
+reused unchanged by the Milestone 5 paper broker, so backtests and paper trading cannot
+disagree on costs.
+
+**Metrics:** total and annualized return, volatility, Sharpe, Sortino, max drawdown,
+Calmar, average exposure, trade count, turnover, fees, win rate (share of profitable
+sells), and annualized excess return and information ratio against BTC and the market
+index. Risk metrics use daily returns annualized over 365 days with a zero risk-free
+rate.
+
+**Benchmarks** (fully invested, ignoring the portfolio limits on purpose):
+
+- `btc_hold`: BTC bought once.
+- `equal_weight_hold`: 1/N bought once and never rebalanced.
+- `market_index`: the S&P-style index, without costs.
+
+**Walk-forward:** the baselines have nothing to fit, so they run continuously and results
+are broken down per calendar year (`backtest.period`). `walk_forward_splits()` provides
+expanding or rolling train/test windows for Milestone 7's models.
+
+**Circuit-breaker comparison:** with `backtest.compare_without_breaker: true` each strategy
+also runs with the breaker off (`<name>_no_breaker`), so its effect is measured, not
+assumed. Runs execute in parallel (`backtest.workers`); all six take about 3 minutes.
+
+**First results** (research period; hold-out untouched; details in
+`docs/review-log.md`):
+
+| | Total | CAGR | Sharpe | Max DD |
+|---|---|---|---|---|
+| equal_weight / no breaker | +618% / +2,327% | 57% / 107% | 1.10 / 1.46 | 64% / 76% |
+| momentum (weekly) / no breaker | +431% / +1,150% | 46% / 78% | 1.02 / 1.32 | 48% / 54% |
+| volatility_adjusted / no breaker | +514% / +1,309% | 51% / 83% | 1.06 / 1.30 | 56% / 73% |
+| btc_hold | +688% | 60% | 1.10 | 77% |
+| equal_weight_hold | +1,256% | 81% | 1.21 | 75% |
+| market_index | +1,222% | 84% | 1.24 | 78% |
+
+The 15% circuit breaker tripped 32-39 times and cut returns several-fold while lowering
+the worst drawdown only modestly. These are in-sample numbers from one bull-bear-bull
+cycle, not forecasts.
 
 ## Querying with DuckDB
 
@@ -402,7 +470,15 @@ Unit tests cover:
   not change when future rows change;
 - portfolio manager: reserve, caps and redistribution, the rebalance band, turnover
   scaling, forced cap/reserve corrections, frozen assets, the cost gate, minimum order
-  value, and the circuit breaker (trip, cooldown, reset); plus the `decide` CLI.
+  value, and the circuit breaker (trip, cooldown, reset, disabled); plus the `decide` CLI;
+- weekly momentum: re-rank schedule, holding between re-ranks, postponed re-ranks, reset;
+- execution: slippage and fees against hand-calculated fills, a 0.90% round trip,
+  average cost and realized P&L, partial fills limited by cash or holdings, rejections;
+- backtester: fill prices strictly after the decision; cash reconciling exactly with the
+  trade ledger; flat prices losing exactly the costs; results up to T unchanged when all
+  data after T is altered; rejected orders when a fill price is missing; the circuit
+  breaker in a simulated crash; benchmarks; metrics on known curves; walk-forward splits;
+  and the `backtest` CLI including the hold-out guard.
 
 Integration tests download three hours of real 1m data for all five assets and check:
 
@@ -442,7 +518,7 @@ Integration tests download three hours of real 1m data for all five assets and c
 1. **Market data foundation** (done)
 2. **Feature pipeline** (done)
 3. **Baseline strategies and portfolio constraints** (done)
-4. Backtesting engine, metrics and benchmarks
+4. **Backtesting engine, metrics and benchmarks** (done)
 5. Paper broker and live paper-trading loop
 6. Streamlit dashboard
 7. Predictive models (linear and LightGBM, walk-forward evaluation, MLflow)

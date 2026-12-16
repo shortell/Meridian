@@ -16,6 +16,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass, field
 from typing import Protocol
 
+import numpy as np
 import pandas as pd
 
 
@@ -49,6 +50,9 @@ class StrategyOutput:
 
 
 class Strategy(Protocol):
+    """Strategies may keep state built from earlier snapshots; such strategies also
+    define ``reset()``, which the backtester calls before every run."""
+
     name: str
 
     def decide(self, snapshot: Snapshot) -> StrategyOutput: ...
@@ -56,8 +60,20 @@ class Strategy(Protocol):
 
 def iter_snapshots(features: pd.DataFrame) -> Iterator[Snapshot]:
     """Yield one snapshot per decision time from a long (time, asset, ...) table."""
-    for time, rows in features.groupby("time", sort=True):
-        yield Snapshot(time=time, features=rows.drop(columns="time").set_index("asset"))
+    ordered = features.sort_values(["time", "asset"], kind="stable")
+    times = ordered["time"].to_numpy()
+    if len(times) == 0:
+        return
+    columns = ordered.columns.drop(["time", "asset"])
+    values = ordered[columns].to_numpy()
+    assets = ordered["asset"].to_numpy()
+    starts = np.flatnonzero(np.r_[True, times[1:] != times[:-1]])
+    ends = np.r_[starts[1:], len(times)]
+    time_values = ordered["time"].iloc[starts]
+    for t, i, j in zip(time_values, starts, ends, strict=True):
+        frame = pd.DataFrame(values[i:j], index=pd.Index(assets[i:j], name="asset"),
+                             columns=columns)
+        yield Snapshot(time=t, features=frame)
 
 
 def snapshot_at(features: pd.DataFrame, time: pd.Timestamp) -> Snapshot:

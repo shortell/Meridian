@@ -127,7 +127,7 @@ def output_dir(settings: Settings) -> Path:
     return settings.paths.features_dir / settings.features.decision_interval
 
 
-def _git_commit() -> str | None:
+def git_commit() -> str | None:
     try:
         return subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True,
                               check=True, timeout=10).stdout.strip()
@@ -148,7 +148,7 @@ def write_feature_set(fs: FeatureSet, settings: Settings) -> Path:
     manifest = {
         "feature_set_version": FEATURE_SET_VERSION,
         "created_at": datetime.now(UTC).isoformat(timespec="seconds"),
-        "git_commit": _git_commit(),
+        "git_commit": git_commit(),
         "decision_interval": settings.features.decision_interval,
         "assets": sorted(fs.features["asset"].unique().tolist()),
         "time_range": [str(fs.features["time"].min()), str(fs.features["time"].max())],

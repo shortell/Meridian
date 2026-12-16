@@ -78,6 +78,7 @@ portfolio:
   max_turnover: 0.5          # discretionary traded value per decision, fraction of equity
   min_trade_value: 10        # USDT; smaller orders are skipped
   cost_gate_multiplier: 1.0  # models: buy only if expected return > 1.0 x round-trip cost
+  circuit_breaker: true      # set false to disable the drawdown circuit breaker
   max_drawdown: 0.15         # circuit breaker: go to cash at a 15% drawdown from peak...
   breaker_cooldown: 7d       # ...stay in cash this long, then restart with peak = equity
 
@@ -86,8 +87,21 @@ strategies:
     score_feature: ret_7d    # any stored feature; higher = stronger momentum
     top_k: 3                 # hold the k strongest assets, equally weighted
     require_positive: true   # only assets with a positive score; otherwise cash
+    rerank_every: 7d         # re-rank weekly (Mondays 00:00 UTC); hold picks in between
   volatility_adjusted:
     vol_feature: vol_7d      # weights proportional to 1 / this feature
+
+execution:
+  # Orders decided at hour T fill at the 1m close at T + this many minutes (never at the
+  # price the decision was based on). 0 = the open of the 1m candle starting at T.
+  fill_delay_minutes: 1
+
+backtest:
+  start: null                # null = first feature row (2020-08-11); ends at the hold-out
+  period: YE                 # per-period (walk-forward) reporting: YE | QE | ME
+  record_decisions: true     # save every decision's audit record (decisions.jsonl.gz)
+  compare_without_breaker: true  # also run each strategy with the breaker off
+  workers: 0                 # parallel processes; 0 = auto, 1 = sequential
 
 paths:
   data_root: ../data
