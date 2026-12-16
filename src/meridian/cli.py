@@ -11,6 +11,7 @@ Commands:
     decide    show one strategy decision (targets, trades, reasons) at a past time
     backtest  simulate strategies over history and compare them with benchmarks
     paper     live paper trading: run | step | status (simulated fills only)
+    dashboard open the read-only Streamlit dashboard
 """
 
 from __future__ import annotations
@@ -21,6 +22,7 @@ import sys
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass
+from pathlib import Path
 
 import pandas as pd
 
@@ -467,6 +469,31 @@ def cmd_paper_status(app: App, args: argparse.Namespace) -> int:
     return 0
 
 
+# -------------------------------------------------------------------------- dashboard
+DASHBOARD_APP = Path(__file__).resolve().parents[2] / "dashboard" / "app.py"
+
+
+def cmd_dashboard(app: App, args: argparse.Namespace) -> int:
+    import os
+    import subprocess
+
+    from meridian.config import resolve_config_path
+
+    if not DASHBOARD_APP.exists():
+        print(f"error: dashboard not found at {DASHBOARD_APP}", file=sys.stderr)
+        return 2
+    env = dict(os.environ)
+    env["MERIDIAN_CONFIG"] = str(resolve_config_path(args.config).resolve())
+    cmd = [sys.executable, "-m", "streamlit", "run", str(DASHBOARD_APP),
+           "--server.port", str(args.port), "--server.address", args.address,
+           "--server.headless", str(args.headless).lower(),
+           "--browser.gatherUsageStats", "false"]
+    try:
+        return subprocess.call(cmd, env=env)
+    except KeyboardInterrupt:
+        return 0
+
+
 # ------------------------------------------------------------------------------ parser
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="meridian", description=__doc__,
@@ -560,6 +587,12 @@ def build_parser() -> argparse.ArgumentParser:
     pp.add_argument("--fills", type=int, default=10, help="show the last N fills")
     pp.set_defaults(func=cmd_paper_status)
 
+    p = sub.add_parser("dashboard", help="open the read-only Streamlit dashboard")
+    p.add_argument("--port", type=int, default=8501)
+    p.add_argument("--address", default="localhost",
+                   help="interface to listen on (default: this PC only; 0.0.0.0 = your LAN)")
+    p.add_argument("--headless", action="store_true", help="don't open a browser")
+    p.set_defaults(func=cmd_dashboard)
     return parser
 
 

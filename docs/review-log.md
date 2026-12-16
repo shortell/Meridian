@@ -137,3 +137,52 @@ keep unless you object; **[finding]** = a result you should know about.
 23. **[finding] Live check:** one real step at 2026-12-16 00:00 UTC synced, computed
     features, decided and filled 5 buys at the 00:01 price in 7.6 s. The first hour put
     50% to work (the turnover cap), 10% per coin.
+
+---
+
+## Milestone 6 - Dashboard
+
+24. **[default] New dependency: Streamlit 1.68** (`uv add streamlit`; listed in the spec's
+    stack). Charts use Altair, which comes with Streamlit, so nothing else was added.
+    MLflow and LightGBM are not added yet (Milestone 7).
+25. **[default] Layout:** the UI is in `dashboard/app.py` (the spec's repo layout).
+    Loading and calculations are in `src/meridian/dashboard/` so they can be tested.
+    Portfolio valuation moved to `meridian/paper/valuation.py`, shared by
+    `paper status` and the dashboard.
+26. **[default] Three tabs:** Paper portfolio, Live market, Backtests. They cover all ten
+    items in the spec. "Model predictions" is a clearly labelled placeholder on the live
+    chart until Milestone 7.
+27. **[default] Localhost only.** Streamlit listens on every network interface by default.
+    My first test run was reachable on your LAN at 192.168.1.152. `meridian dashboard` now
+    binds to localhost; `--address 0.0.0.0` opts in to sharing.
+28. **[default] Chart rules** (from the data-viz guidance):
+    - colors follow the entity, so BTC is the same blue everywhere and filters never
+      repaint;
+    - `_no_breaker` runs share their strategy's hue and are dashed (the legend shows the
+      dash);
+    - one y-axis per chart; backtest equity is on a log scale fitted to the data;
+    - every chart has a table view.
+    The palette passed the colorblind validator in both modes. Light mode has 4 colors
+    below 3:1 contrast, mitigated with legends, direct labels and tables as the guidance
+    requires.
+29. **[finding] What I could and couldn't verify visually.** I rendered the real charts to
+    PNG and checked them: equity, drawdown, daily returns, allocation, and dark-mode data
+    colors. Two fixes came out of that (axis range, dashed legend). The full app renders
+    with no exceptions in a headless test, and the real server answered its health check.
+    I haven't seen the whole page in a browser: please look at layout and dark-mode chart
+    styling when you first open it.
+30. **[default] Backtest curves are shown as daily points** (last value per day). Hourly
+    data would mean about 350k points per chart, too heavy for a browser. Metrics are
+    still computed from the hourly data.
+
+---
+
+## Not done yet (waiting for you)
+
+- **Nothing from Milestones 4-6 is committed.** Your rule is to commit only when you ask.
+  All of it is on branch `milestone-4-backtest` (built on `milestone-3-strategies`). I'd
+  suggest one commit per milestone.
+- **Milestone 7 (predictive models) not started.** It's the research-heavy milestone: ridge
+  and LightGBM, the 1h/4h/24h ensemble, walk-forward model selection, MLflow, and the
+  cost gate. Its evaluation depends on your answer to entry 10 (circuit breaker), so I
+  stopped here rather than build on an assumption you might reverse.

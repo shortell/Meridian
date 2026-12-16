@@ -3,12 +3,13 @@
 A modular cryptocurrency portfolio research and **paper-trading** system. The project
 specification and roadmap live in [`AGENTS.md`](AGENTS.md).
 
-**Status: Milestone 5 - Paper Trading.** Meridian downloads, validates and stores OHLCV
+**Status: Milestone 6 - Dashboard.** Meridian downloads, validates and stores OHLCV
 candles, and builds point-in-time features, forward-return targets and a volume-weighted
 market index. Three baseline strategies turn features into desired weights; a portfolio
 manager applies the risk limits and plans trades with a reason for each. A backtester
 simulates them over history, and a live paper trader runs the same code every hour on
-real prices with simulated fills. There are no predictive models yet. **Meridian never
+real prices with simulated fills. A read-only Streamlit dashboard shows the paper
+portfolio, live prices and backtest results. There are no predictive models yet. **Meridian never
 places real orders:** it has no exchange credentials and no live broker.
 Open questions and assumptions to review are in [`docs/review-log.md`](docs/review-log.md).
 
@@ -31,6 +32,7 @@ uv run meridian decide --strategy momentum --at 2024-06-01T12:00 --holdings BTC=
 uv run meridian backtest        # all strategies vs benchmarks, 2020-08 to 2024 (~3 min)
 uv run meridian paper run       # live paper trading, one decision per hour (Ctrl+C to stop)
 uv run meridian paper status    # paper portfolio: equity, positions, recent fills
+uv run meridian dashboard       # read-only dashboard at http://localhost:8501
 ```
 
 ## Data source
@@ -71,6 +73,7 @@ and `--log-level`.
 | `meridian paper run [--max-steps N] [--no-sync]` | Live paper trading: decides once an hour (about 75 s after each hour) on real prices, fills are simulated. Downloads new candles itself, so `meridian live` is not needed alongside it. Restart any time; missed hours are not traded retroactively. |
 | `meridian paper step [--no-sync]` | Makes the decision for the latest hour if it hasn't been made (for schedulers such as Windows Task Scheduler). |
 | `meridian paper status [--fills N]` | Paper portfolio: equity and P&L at the latest price, cash, positions with average cost and unrealized P&L, breaker state, recent fills. |
+| `meridian dashboard [--port 8501] [--address localhost] [--headless]` | Opens the read-only Streamlit dashboard. It listens on this PC only by default; `--address 0.0.0.0` shares it on your network. |
 | `meridian decide [--strategy NAME] [--at TIME] [--holdings BTC=0.3 ...] [--json]` | Shows one decision at a past hour: desired, target and post-trade weights, each trade with its reason, skipped trades and estimated cost. Starts from all cash unless `--holdings` is given. `--json` prints the full audit record. |
 
 ### Running the live collector
@@ -442,6 +445,30 @@ continue a portfolio under a different strategy.
 market index's 90-day volume lookback before the last two quarterly rebalances
 (at least about 200 days).
 
+## Dashboard (Milestone 6)
+
+`meridian dashboard` opens a read-only Streamlit app (`dashboard/app.py`). It reads what
+the trading system wrote (paper portfolios, backtest runs, stored candles) through
+`src/meridian/dashboard/data.py` and contains no trading logic. Valuation and metrics come
+from the same modules the CLI uses.
+
+| Tab | Shows |
+|---|---|
+| Paper portfolio | Value and P&L, available cash, realized P&L, fees, breaker state; equity curve and drawdown; allocation incl. cash; daily and cumulative returns; open positions with average cost and unrealized P&L; trade history; every decision with the reason for each trade or skip |
+| Live market | Latest 1m prices for a chosen coin (6-72 h, refreshes every minute) and data age. Model forecasts (5/15/30/60 min) will be drawn here in Milestone 7, display-only |
+| Backtests | Pick a saved run: equity curves (log scale) and drawdowns for strategies, no-breaker variants and benchmarks; full metrics table; return by year |
+
+Charts follow a validated colorblind-safe palette:
+
+- Colors follow the entity: BTC is always the same blue, and filtering never repaints
+  the remaining series.
+- A no-breaker run shares its strategy's color and is drawn dashed.
+- Gains are blue and losses red.
+- Every chart has a hover tooltip and a table view.
+
+The live price chart only shows what is stored, so run `meridian paper run` (or
+`meridian live`) to keep it current.
+
 ## Querying with DuckDB
 
 Views: `ohlcv` (processed, use this for research), `raw_ohlcv`, `collection_log` and
@@ -534,7 +561,10 @@ Unit tests cover:
   and the `backtest` CLI including the hold-out guard;
 - paper trading: steps reproduce the backtest exactly; idempotent steps; missed hours not
   traded; restart with a stateful strategy matching an uninterrupted run; crash rollback;
-  stale data; the strategy-switch guard; paper-only guards; and the `paper` CLI.
+  stale data; the strategy-switch guard; paper-only guards; and the `paper` CLI;
+- dashboard: drawdown and daily series, paper and backtest views, allocation summing to
+  100%, colors fixed per entity under filtering, chart specs, and a headless render of
+  the whole app with a real paper portfolio and backtest run.
 
 Integration tests download three hours of real 1m data for all five assets and check:
 
@@ -576,5 +606,5 @@ Integration tests download three hours of real 1m data for all five assets and c
 3. **Baseline strategies and portfolio constraints** (done)
 4. **Backtesting engine, metrics and benchmarks** (done)
 5. **Paper broker and live paper-trading loop** (done)
-6. Streamlit dashboard
+6. **Streamlit dashboard** (done)
 7. Predictive models (linear and LightGBM, walk-forward evaluation, MLflow)
