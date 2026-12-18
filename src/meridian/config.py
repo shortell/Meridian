@@ -213,9 +213,34 @@ class VolatilityConfig(_Model):
     vol_feature: str = "vol_7d"
 
 
+class ForecastConfig(_Model):
+    """Forecast-driven allocation (Milestone 8), fixed before any backtest result.
+
+    ``gate``  the spec read literally: hold a coin while its 24h forecast is positive;
+              buy only if the forecast beats the round-trip cost.
+    ``hold``  the same, on the forecast smoothed over ``smooth_halflife_hours`` and
+              scaled by ``hold_days``: a position is held for days, so the cost is
+              compared with the expected gain over the expected holding period.
+    ``tilt``  equal weight tilted toward better forecasts: (1/N) x clip(1 + strength x
+              cross-sectional z, 0, 2), no cost gate (the manager's band and turnover
+              limit still apply).
+    ``tilt_weekly`` (research Stage 6, fixed before its first run) the same tilt, set
+              only at each ``rerank_every`` slot (Mondays 00:00 UTC, as momentum) and
+              held in between, so it trades about weekly instead of hourly.
+    """
+
+    mu_column: str = "mu_24h"
+    smooth_halflife_hours: float = Field(default=24.0, gt=0)
+    hold_days: float = Field(default=7.0, gt=0)
+    exit_below: float = 0.0
+    tilt_strength: float = Field(default=0.5, ge=0)
+    rerank_every: str = "7d"     # tilt_weekly: how often the tilt is recomputed
+
+
 class StrategiesConfig(_Model):
     momentum: MomentumConfig = Field(default_factory=MomentumConfig)
     volatility_adjusted: VolatilityConfig = Field(default_factory=VolatilityConfig)
+    forecast: ForecastConfig = Field(default_factory=ForecastConfig)
 
 
 class ExecutionConfig(_Model):
@@ -249,6 +274,48 @@ class BacktestConfig(_Model):
     def _parse_start(cls, value: Any) -> Any:
         if value is None or value == "":
             return None
+        return to_utc_timestamp(value).to_pydatetime()
+
+
+HORIZONS = ["5m", "15m", "30m", "1h", "4h", "24h", "3d"]
+
+
+class ModelsConfig(_Model):
+    """Multi-horizon forecast models (Milestone 7). Forecasts under 24h are display-only."""
+
+    horizons: list[str] = Field(default_factory=lambda: list(HORIZONS), min_length=1)
+    # Spacing of research dataset rows (features are computed every minute, then sampled).
+    sample_every: str = "5m"
+    # Training-row spacing per horizon: longer horizons overlap heavily, so fewer rows.
+    train_every: dict[str, str] = Field(default_factory=lambda: {
+        "5m": "5m", "15m": "5m", "30m": "10m", "1h": "15m", "4h": "30m", "24h": "1h",
+        "3d": "2h"})
+    # Walk-forward: first test period starts here; each test period is this long.
+    walk_forward_start: datetime = datetime(2022, 1, 1, tzinfo=UTC)
+    test_period: str = "180d"
+    # Research families adopted into the models (research Stage 6; see
+    # features/families). Return and volatility models use separate sets: a family that
+    # helps one can hurt the other. ``return_families_by_horizon`` adds families for
+    # single horizons only (each horizon has its own model).
+    return_families: list[str] = Field(default_factory=list)
+    return_families_by_horizon: dict[str, list[str]] = Field(default_factory=dict)
+    volatility_families: list[str] = Field(default_factory=list)
+    # Live: trailing 1m history used to compute features each minute (7d window + margin).
+    # Raised automatically to cover the longest adopted family's lookback.
+    live_lookback: str = "8d"
+    live_poll_seconds: float = Field(default=2.0, ge=0.5, le=60)   # forming-candle refresh
+    live_port: int = Field(default=8765, ge=1024, le=65535)        # local forecast stream
+
+    @field_validator("horizons")
+    @classmethod
+    def _check_horizons(cls, value: list[str]) -> list[str]:
+        for h in value:
+            parse_duration(h)
+        return value
+
+    @field_validator("walk_forward_start", mode="before")
+    @classmethod
+    def _parse_wf(cls, value: Any) -> Any:
         return to_utc_timestamp(value).to_pydatetime()
 
 
@@ -311,12 +378,51 @@ class PathsConfig(_Model):
         return self.data_root / "backtests"
 
     @property
+    def models_dir(self) -> Path:
+        return self.data_root / "models"
+
+    @property
+    def predictions_dir(self) -> Path:
+        return self.data_root / "predictions"
+
+    @property
     def paper_dir(self) -> Path:
         return self.data_root / "paper"
 
 
 class LoggingConfig(_Model):
     level: str = "INFO"
+
+
+class ResearchConfig(_Model):
+    """Feature-lab test (``meridian research``), pre-registered before any results.
+
+    A candidate family is adopted only if, for at least one horizon, the daily IC gain over
+    the base features has a Newey-West t-stat >= ``hurdle_t`` (Harvey, Liu & Zhu 2016: a
+    t > 3 hurdle when many ideas are tried) and is positive in >= ``min_better_folds``
+    folds, and on no horizon does it lose more than ``max_ic_loss`` of IC.
+
+    Revised 2026-12-16 (lab v2) after the v1 placebo (pure noise) reached t = 4.0: a
+    day-level t-stat counts refit randomness as evidence (seed changes alone gave
+    |t| up to 2.2). Every walk now averages ``seeds`` LightGBM seeds, uses no column
+    subsampling (``colsample``), and the t-stat must also beat every placebo draw's t at
+    that horizon (an empirical null).
+    """
+
+    horizons: list[str] = Field(default_factory=lambda: ["15m", "1h", "4h", "24h"],
+                                min_length=1)
+    hurdle_t: float = Field(default=3.0, gt=0)
+    min_better_folds: int = Field(default=4, ge=1)
+    max_ic_loss: float = Field(default=0.002, ge=0)
+    seeds: int = Field(default=3, ge=1)
+    colsample: float = Field(default=1.0, gt=0, le=1)
+
+    @field_validator("horizons")
+    @classmethod
+    def _check_horizons(cls, value: list[str]) -> list[str]:
+        for h in value:
+            parse_duration(h)
+        return value
 
 
 class Settings(_Model):
@@ -331,6 +437,8 @@ class Settings(_Model):
     execution: ExecutionConfig = Field(default_factory=ExecutionConfig)
     backtest: BacktestConfig = Field(default_factory=BacktestConfig)
     paper: PaperConfig = Field(default_factory=PaperConfig)
+    models: ModelsConfig = Field(default_factory=ModelsConfig)
+    research: ResearchConfig = Field(default_factory=ResearchConfig)
     paths: PathsConfig
     logging: LoggingConfig = Field(default_factory=LoggingConfig)
 

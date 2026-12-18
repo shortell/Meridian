@@ -514,6 +514,9 @@ only (2025+ was not examined). They refine the sections above.
    features and must only look forward from the decision time.
 4. **Features:** no dimension reduction. All features are kept; correlation reports are
    produced; the linear baseline uses ridge regression to cope with collinearity.
+   Confirmed by experiment (2026-12-17): cluster pruning, PCA, PLS, kernel PCA, an MLP
+   bottleneck and UMAP were all worse than keeping every feature, whether they
+   replaced the features or were added to them (docs/review-log.md, entry 58).
 5. **Scale-free features only:** raw prices never enter a model. Use log returns, ratios to
    moving averages, ranges and ATR divided by price, and volume relative to its own history.
    This is enforced by tests.
@@ -528,6 +531,15 @@ only (2025+ was not examined). They refine the sections above.
    - time of day and day of week;
    - market context (index return and volatility, BTC's index weight);
    - each coin's return relative to BTC and to the market index.
+   - research Stage 6 (2026-12-17; review-log entries 59-65). Families that passed the
+     feature lab and its confirmation run, configured under `models` in settings.yaml:
+     - return models: `fragility` (absorption ratio and market early-warning gauges)
+       at 1h, 4h and 24h, plus `memory` (30-90 day returns, trend and distance to
+       highs and lows) at 4h only;
+     - volatility models: `leadlag` (BTC and market lead-lag), `ranges` (range-based
+       volatility, jump share) and `liquidity` (spread estimators) at every horizon.
+     Trade-level flow, derivatives positioning, topology, regime models and the others
+     tested did not pass and are not used.
 8. **Market index (S&P-style, volume-weighted):** follow S&P mechanics with liquidity
    weights:
    - weights proportional to trailing 90-day USDT volume, measured before each rebalance

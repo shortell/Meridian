@@ -224,3 +224,6 @@ __marimo__/
 
 # Meridian runtime data (market data, metadata, logs) - never committed
 /data/
+
+# MLflow local run artifacts - never committed
+/mlruns/

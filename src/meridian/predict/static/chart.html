@@ -1,0 +1,298 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<link rel="icon" href="data:,">
+<title>Meridian - live forecasts</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<script src="/static/vendor/lightweight-charts.standalone.production.js"></script>
+<style>
+  :root {
+    --bg: #ffffff; --text: #1f1f1f; --muted: #6b6b6b; --rule: #e3e3e3; --grid: #f0f0f0;
+    --up: #257de0; --down: #ec4647; --path: #3d3d3d; --band: #9c9c9c;
+  }
+  body.dark {
+    --bg: #191919; --text: #ececec; --muted: #a3a3a3; --rule: #333333; --grid: #242424;
+    --up: #338ced; --down: #eb6263; --path: #d6d6d6; --band: #7a7a7a;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; padding: 12px 14px; background: var(--bg); color: var(--text);
+         font: 14px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  header { display: flex; flex-wrap: wrap; gap: 10px 18px; align-items: center;
+           margin-bottom: 8px; }
+  header h1 { font-size: 16px; margin: 0; font-weight: 600; }
+  select { font: inherit; padding: 3px 6px; background: var(--bg); color: var(--text);
+           border: 1px solid var(--rule); border-radius: 6px; }
+  .status { color: var(--muted); font-size: 13px; }
+  .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%;
+         margin-right: 5px; background: var(--muted); vertical-align: 1px; }
+  .dot.live { background: #00b894; }
+  .dot.down { background: var(--down); }
+  h2 { font-size: 14px; font-weight: 600; margin: 14px 0 4px; }
+  .sub { color: var(--muted); font-size: 12.5px; margin: 0 0 6px; }
+  .chart { width: 100%; height: 340px; border: 1px solid var(--rule); border-radius: 8px;
+           overflow: hidden; }
+  .legend { display: flex; flex-wrap: wrap; gap: 4px 14px; font-size: 13px;
+            margin: 6px 0 0; }
+  .legend label { cursor: pointer; user-select: none; }
+  .swatch { display: inline-block; width: 16px; height: 0; border-top: 2px solid;
+            margin-right: 5px; vertical-align: 4px; }
+  .swatch.dash { border-top-style: dashed; }
+  table { border-collapse: collapse; width: 100%; font-size: 13px; margin-top: 4px; }
+  th, td { text-align: right; padding: 4px 8px; border-bottom: 1px solid var(--rule);
+           font-variant-numeric: tabular-nums; }
+  th:first-child, td:first-child { text-align: left; }
+  th { color: var(--muted); font-weight: 500; }
+  .badge { font-size: 12px; padding: 1px 6px; border-radius: 9px; border: 1px solid; }
+  .badge.skill { color: var(--text); border-color: #00b894; }
+  .badge.none { color: var(--muted); border-color: var(--rule); }
+  .note { color: var(--muted); font-size: 12.5px; margin-top: 8px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Live forecasts</h1>
+  <label>Coin <select id="asset"></select></label>
+  <span class="status"><span id="dot" class="dot"></span><span id="status">connecting...</span></span>
+  <span class="status" id="price"></span>
+</header>
+
+<h2>Next hour: 5, 15, 30 and 60 minutes</h2>
+<p class="sub">1-minute candles. The solid grey path is the latest forecast, starting at the
+  live price and labelled with each horizon's expected change; the dashed lines are its
+  uncertainty band (&plusmn;1 standard deviation). Each coloured line is where that
+  horizon's forecasts said the price would be, plotted at the time they were for, so you can
+  compare it with what happened.</p>
+<div id="short" class="chart"></div>
+<div id="legend-short" class="legend"></div>
+
+<h2>Next days: 4 hours, 24 hours and 3 days</h2>
+<p class="sub">1-hour candles; forecast trails use the forecast made at the top of each hour.</p>
+<div id="long" class="chart"></div>
+<div id="legend-long" class="legend"></div>
+
+<h2>Latest forecast</h2>
+<table id="table"><thead><tr>
+  <th>Horizon</th><th>Forecast for</th><th>Expected change</th><th>Strength</th>
+  <th>Likely range (&plusmn;1 sd)</th><th>Forecast price</th><th>Model</th><th>Walk-forward IC</th><th>Track record</th>
+</tr></thead><tbody></tbody></table>
+<p class="note">Display only: these forecasts never place trades. "Skill" means the model's
+  ranking of future moves was reliably better than chance in walk-forward tests on
+  2022-2024 (positive in most test periods, t-stat &ge; 2). Short horizons rarely beat the
+  0.9% round-trip trading cost even when they show skill. "Strength" is the expected change
+  divided by the typical move (sd): honest forecasts of crypto prices are small, usually well
+  under 0.1 sd, so the path looks nearly flat next to the range.</p>
+
+<script>
+"use strict";
+const LWC = LightweightCharts;
+const params = new URLSearchParams(location.search);
+if (params.get("theme") === "dark") document.body.classList.add("dark");
+const css = name => getComputedStyle(document.body).getPropertyValue(name).trim();
+const dark = document.body.classList.contains("dark");
+// Fixed colour per horizon (validated categorical palette, blue/red kept for candles).
+const HCOLOR = dark
+  ? {"5m": "#e76624", "15m": "#00a888", "30m": "#d28e05", "1h": "#9887ef",
+     "4h": "#e24d8b", "24h": "#0aac23", "3d": "#9887ef"}
+  : {"5m": "#f47230", "15m": "#00b894", "30m": "#f2a600", "1h": "#6a4ce2",
+     "4h": "#ee7fac", "24h": "#008a17", "3d": "#6a4ce2"};
+const SHORT = ["5m", "15m", "30m", "1h"], LONG = ["4h", "24h", "3d"];
+const MIN = 60, HOUR = 3600;
+
+const fmtPrice = p => p >= 100 ? p.toLocaleString(undefined, {maximumFractionDigits: 2})
+                                : p.toLocaleString(undefined, {maximumSignificantDigits: 5});
+const fmtPct = x => (x >= 0 ? "+" : "") + (100 * x).toFixed(Math.abs(x) < 0.01 ? 3 : 2) + "%";
+const localTime = t => new Date(t * 1000).toLocaleString(undefined,
+  {month: "short", day: "numeric", hour: "2-digit", minute: "2-digit"});
+
+function makeChart(el) {
+  return LWC.createChart(el, {
+    autoSize: true,
+    layout: {background: {type: "solid", color: css("--bg")}, textColor: css("--muted"),
+             fontFamily: "system-ui, sans-serif"},
+    grid: {vertLines: {color: css("--grid")}, horzLines: {color: css("--grid")}},
+    rightPriceScale: {borderColor: css("--rule")},
+    timeScale: {borderColor: css("--rule"), timeVisible: true, secondsVisible: false,
+                rightOffset: 2},
+    crosshair: {mode: LWC.CrosshairMode.Normal},
+    localization: {timeFormatter: localTime, priceFormatter: fmtPrice},
+  });
+}
+
+// One panel = candles + forecast cone + a trail per horizon + a future spacer.
+class Panel {
+  constructor(el, legendEl, horizons, step) {
+    this.horizons = horizons; this.step = step;
+    this.chart = makeChart(el);
+    this.candles = this.chart.addSeries(LWC.CandlestickSeries, {
+      upColor: css("--up"), downColor: css("--down"), wickUpColor: css("--up"),
+      wickDownColor: css("--down"), borderVisible: false});
+    const line = (color, extra = {}) => this.chart.addSeries(LWC.LineSeries, {
+      color, lineWidth: 2, priceLineVisible: false, lastValueVisible: false,
+      crosshairMarkerVisible: false, ...extra});
+    this.spacer = line("rgba(0,0,0,0)", {visible: true, lineWidth: 1});
+    this.trails = {};
+    for (const h of horizons) this.trails[h] = line(HCOLOR[h], {lineWidth: 1.5});
+    this.upper = line(css("--band"), {lineWidth: 1, lineStyle: LWC.LineStyle.Dashed});
+    this.lower = line(css("--band"), {lineWidth: 1, lineStyle: LWC.LineStyle.Dashed});
+    this.path = line(css("--path"), {lineWidth: 2});
+    this.pathMarkers = LWC.createSeriesMarkers(this.path, []);
+    this.lastTrail = {}; this.lastBar = null; this.spacerEnd = 0; this.cone = null;
+    legendEl.innerHTML = "";
+    for (const h of horizons) {
+      const lab = document.createElement("label");
+      lab.innerHTML = `<input type="checkbox" checked> <span class="swatch" style="border-color:${HCOLOR[h]}"></span>${h} forecasts`;
+      lab.querySelector("input").onchange = e => this.trails[h].applyOptions({visible: e.target.checked});
+      legendEl.appendChild(lab);
+    }
+    const lab = document.createElement("span");
+    lab.innerHTML = `<span class="swatch" style="border-color:${css("--path")}"></span>latest forecast &nbsp;<span class="swatch dash" style="border-color:${css("--band")}"></span>range`;
+    legendEl.appendChild(lab);
+  }
+  slot(t) { return Math.floor(t / this.step) * this.step; }
+  setCandles(bars) {
+    this.candles.setData(bars.map(b => ({time: b.t, open: b.o, high: b.h, low: b.l, close: b.c})));
+    this.lastBar = bars.length ? {...bars[bars.length - 1]} : null;
+  }
+  // A 1m candle (forming or closed): merged into this panel's bar size.
+  addMinute(c) {
+    const t = this.slot(c.t);
+    let bar;
+    if (this.lastBar && this.lastBar.t === t) {
+      bar = this.lastBar;
+      if (this.step === MIN) Object.assign(bar, {o: c.o, h: c.h, l: c.l, c: c.c});
+      else { bar.h = Math.max(bar.h, c.h); bar.l = Math.min(bar.l, c.l); bar.c = c.c; }
+    } else if (!this.lastBar || t > this.lastBar.t) {
+      bar = {t, o: c.o, h: c.h, l: c.l, c: c.c};
+    } else return;                          // older than what is shown
+    this.lastBar = bar;
+    this.candles.update({time: bar.t, open: bar.o, high: bar.h, low: bar.l, close: bar.c});
+    if (this.cone) this.drawCone(this.cone);  // keep the forecast anchored to the live price
+  }
+  // Empty slots up to `until`, so the future part of the time axis is proportional.
+  extendSpacer(until) {
+    let t = Math.max(this.spacerEnd, this.lastBar ? this.lastBar.t : 0) + this.step;
+    for (; t <= until; t += this.step) this.spacer.update({time: t});
+    this.spacerEnd = Math.max(this.spacerEnd, until);
+  }
+  // A forecast record: extend trails (where it applies) and redraw the cone.
+  addForecast(r, latest) {
+    const minuteOk = this.step === MIN || r.time % HOUR === 0;
+    for (const f of r.horizons) {
+      if (!this.horizons.includes(f.h) || !minuteOk) continue;
+      const t = this.slot(r.time + f.minutes * MIN);
+      if (this.lastTrail[f.h] !== undefined && t <= this.lastTrail[f.h]) continue;
+      this.trails[f.h].update({time: t, value: r.price * Math.exp(f.ret)});
+      this.lastTrail[f.h] = t;
+    }
+    if (latest) this.drawCone(r);
+  }
+  // The latest forecast as a path from the live price (the forming candle's close). The
+  // models forecast returns from the last closed minute; applying them to the live price
+  // only shifts the path by the seconds since then. Trails keep the forecast's own price.
+  drawCone(r) {
+    this.cone = r;
+    const live = this.lastBar && this.lastBar.t >= this.slot(r.time) ? this.lastBar : null;
+    const base = live ? live.c : r.price, start = live ? live.t : this.slot(r.time);
+    const pts = [], up = [], lo = [], marks = [];
+    pts.push({time: start, value: base}); up.push({time: start, value: base});
+    lo.push({time: start, value: base});
+    let far = start;
+    for (const f of r.horizons) {
+      if (!this.horizons.includes(f.h)) continue;
+      const t = this.slot(r.time + f.minutes * MIN);
+      if (t <= pts[pts.length - 1].time) continue;
+      pts.push({time: t, value: base * Math.exp(f.ret)});
+      up.push({time: t, value: base * Math.exp(f.ret + f.sigma)});
+      lo.push({time: t, value: base * Math.exp(f.ret - f.sigma)});
+      // Alternate labels above/below the path so neighbouring horizons don't overlap.
+      marks.push({time: t, position: marks.length % 2 ? "belowBar" : "aboveBar",
+                  shape: "circle", color: HCOLOR[f.h], size: 1,
+                  text: `${f.h} ${fmtPct(Math.exp(f.ret) - 1)}`});
+      far = t;
+    }
+    this.extendSpacer(far + (this.step === MIN ? 12 : 4) * this.step);  // room for labels
+    this.path.setData(pts); this.upper.setData(up); this.lower.setData(lo);
+    this.pathMarkers.setMarkers(marks);
+  }
+}
+
+const state = {asset: params.get("asset") || "BTC", latest: null, meta: {}};
+let shortP, longP;
+
+function renderTable(r) {
+  const body = document.querySelector("#table tbody");
+  body.innerHTML = "";
+  if (!r) { body.innerHTML = '<tr><td colspan="9">No forecast yet - the first arrives within a minute.</td></tr>'; return; }
+  for (const f of r.horizons) {
+    const m = state.meta[f.h] || {};
+    const tr = document.createElement("tr");
+    const lo = Math.exp(f.ret - f.sigma) - 1, hi = Math.exp(f.ret + f.sigma) - 1;
+    const z = f.sigma > 0 ? f.ret / f.sigma : 0;
+    const lean = Math.abs(z) < 0.005 ? "none" : `${z > 0 ? "\u2191" : "\u2193"} ${Math.abs(z).toFixed(2)} sd`;
+    tr.innerHTML = `<td><span class="swatch" style="border-color:${HCOLOR[f.h]}"></span>${f.h}</td>
+      <td>${localTime(r.time + f.minutes * MIN)}</td>
+      <td>${fmtPct(Math.exp(f.ret) - 1)}</td><td>${lean}</td><td>${fmtPct(lo)} to ${fmtPct(hi)}</td>
+      <td>${fmtPrice(r.price * Math.exp(f.ret))}</td><td>${f.model}</td>
+      <td>${m.mean_fold_ic == null ? "-" : m.mean_fold_ic.toFixed(3) + " (" + m.positive_folds + ")"}</td>
+      <td><span class="badge ${f.skill ? "skill" : "none"}">${f.skill ? "skill" : "no demonstrated skill"}</span></td>`;
+    body.appendChild(tr);
+  }
+}
+
+async function load(asset) {
+  state.asset = asset;
+  const res = await fetch(`/api/snapshot?asset=${encodeURIComponent(asset)}`);
+  const snap = await res.json();
+  const sel = document.getElementById("asset");
+  if (!sel.options.length) {
+    for (const a of snap.assets) sel.add(new Option(a, a, false, a === asset));
+    sel.onchange = e => load(e.target.value);
+  }
+  state.meta = Object.fromEntries(snap.horizons.map(h => [h.h, h]));
+  for (const id of ["short", "long"]) document.getElementById(id).innerHTML = "";
+  shortP = new Panel(document.getElementById("short"), document.getElementById("legend-short"), SHORT, MIN);
+  longP = new Panel(document.getElementById("long"), document.getElementById("legend-long"), LONG, HOUR);
+  shortP.setCandles(snap.candles_1m);
+  longP.setCandles(snap.candles_1h);
+  if (snap.forming) { shortP.addMinute(snap.forming); longP.addMinute(snap.forming); }
+  const fc = snap.forecasts;
+  fc.forEach((r, i) => { shortP.addForecast(r, i === fc.length - 1); longP.addForecast(r, i === fc.length - 1); });
+  state.latest = fc.length ? fc[fc.length - 1] : null;
+  renderTable(state.latest);
+  shortP.chart.timeScale().setVisibleLogicalRange({from: Math.max(0, snap.candles_1m.length - 180), to: snap.candles_1m.length + 72});
+  longP.chart.timeScale().setVisibleLogicalRange({from: Math.max(0, snap.candles_1h.length - 120), to: snap.candles_1h.length + 76});
+  showPrice(snap.forming);
+}
+
+function showPrice(c) {
+  if (c) document.getElementById("price").textContent = `${state.asset} ${fmtPrice(c.c)}`;
+}
+
+function setStatus(kind, text) {
+  document.getElementById("dot").className = "dot " + kind;
+  document.getElementById("status").textContent = text;
+}
+
+function connect() {
+  const es = new EventSource("/api/stream");
+  es.onopen = () => setStatus("live", "live");
+  es.onerror = () => setStatus("down", "reconnecting...");
+  es.addEventListener("candle", e => {
+    const c = JSON.parse(e.data);
+    if (c.asset !== state.asset || !shortP) return;
+    shortP.addMinute(c); longP.addMinute(c); showPrice(c);
+    setStatus("live", "live - updated " + new Date().toLocaleTimeString());
+  });
+  es.addEventListener("forecast", e => {
+    const r = JSON.parse(e.data);
+    if (r.asset !== state.asset || !shortP) return;
+    shortP.addForecast(r, true); longP.addForecast(r, true);
+    state.latest = r; renderTable(r);
+  });
+}
+
+load(state.asset).then(connect).catch(err => setStatus("down", "error: " + err));
+</script>
+</body>
+</html>

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import pandas as pd
 import streamlit as st
+import streamlit.components.v1 as components
 
 from meridian.config import load_settings
 from meridian.dashboard import charts
@@ -151,30 +152,42 @@ with tab_paper:
                          hide_index=True)
 
 # -------------------------------------------------------------------- market
+def forecasts_running(port: int) -> bool:
+    from meridian.predict.server import is_running
+    return is_running(port)
+
+
 with tab_market:
-    st.subheader("Current prices")
-    asset = st.selectbox("Asset", settings.ingestion.assets)
-    hours = st.select_slider("Window", options=[6, 12, 24, 48, 72], value=24,
-                             format_func=lambda h: f"last {h} h")
+    port = settings.models.live_port
+    if forecasts_running(port):
+        st.caption("Live candles and model forecasts, pushed as they happen (no refresh). "
+                   "Display only: forecasts never place trades.")
+        components.iframe(f"http://localhost:{port}/?theme={theme or 'light'}",
+                          height=1280, scrolling=True)
+    else:
+        st.info("Live forecasts are not running. Start them in a terminal with "
+                "`uv run meridian predict run`, then reload this tab. Until then, stored "
+                "prices are shown below.")
+        st.subheader("Current prices")
+        asset = st.selectbox("Asset", settings.ingestion.assets)
+        hours = st.select_slider("Window", options=[6, 12, 24, 48, 72], value=24,
+                                 format_func=lambda h: f"last {h} h")
 
-    @st.fragment(run_every=60)
-    def live_chart() -> None:
-        prices = recent_prices(store, settings, asset, hours)
-        if prices.empty:
-            st.info("No stored candles. Run `meridian ingest` or `meridian paper run`.")
-            return
-        last = prices.iloc[-1]
-        lag = pd.Timestamp.now(tz="UTC") - last["timestamp"]
-        st.metric(f"{asset}/{QUOTE}", f"{last['close']:,.4f}",
-                  f"data {lag.total_seconds() / 60:.0f} min old", delta_color="off")
-        st.altair_chart(charts.price_chart(prices, asset, mode=theme),
-                        width="stretch")
-        table_twin(f"{asset} 1m closes", prices.set_index("timestamp").iloc[::-1])
+        @st.fragment(run_every=60)
+        def live_chart() -> None:
+            prices = recent_prices(store, settings, asset, hours)
+            if prices.empty:
+                st.info("No stored candles. Run `meridian ingest` or `meridian paper run`.")
+                return
+            last = prices.iloc[-1]
+            lag = pd.Timestamp.now(tz="UTC") - last["timestamp"]
+            st.metric(f"{asset}/{QUOTE}", f"{last['close']:,.4f}",
+                      f"data {lag.total_seconds() / 60:.0f} min old", delta_color="off")
+            st.altair_chart(charts.price_chart(prices, asset, mode=theme),
+                            width="stretch")
+            table_twin(f"{asset} 1m closes", prices.set_index("timestamp").iloc[::-1])
 
-    live_chart()
-    st.info("Model forecasts (5, 15, 30 and 60 minutes ahead) will be drawn on this "
-            "chart once predictive models exist (Milestone 7). They are for display "
-            "only and never trigger trades.")
+        live_chart()
 
 # ------------------------------------------------------------------ backtests
 with tab_backtest:

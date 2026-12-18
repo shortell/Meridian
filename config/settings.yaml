@@ -107,6 +107,13 @@ strategies:
     rerank_every: 7d         # re-rank weekly (Mondays 00:00 UTC); hold picks in between
   volatility_adjusted:
     vol_feature: vol_7d      # weights proportional to 1 / this feature
+  forecast:                  # forecast_gate / forecast_hold / forecast_tilt (Milestone 8)
+    mu_column: mu_24h        # 24h multi-horizon ensemble from `meridian models evaluate`
+    smooth_halflife_hours: 24  # hold, tilt: smooth the hourly forecast
+    hold_days: 7             # hold: cost compared with expected gain over a week's hold
+    exit_below: 0.0          # gate, hold: sell when the forecast falls below this
+    tilt_strength: 0.5       # tilt: weight = equal share x clip(1 + 0.5 x z, 0, 2)
+    rerank_every: 7d         # tilt_weekly: recompute the tilt Mondays 00:00 UTC, hold between
 
 execution:
   # Orders decided at hour T fill at the 1m close at T + this many minutes (never at the
@@ -131,6 +138,26 @@ paper:
   feature_lookback_days: 400 # trailing 1m history used for each hour's features
   sync_data: true            # download new candles before each decision
   extra_delay_seconds: 5     # wait after the fill candle closes (plus the 10 s grace)
+
+models:                    # forecast models (Milestone 7); families adopted in research Stage 6
+  # Return models: base features plus these research families, per horizon (only where
+  # experiments/stage6_confirm.py confirmed them; review-log entries 59 and 64).
+  return_families_by_horizon:
+    1h: [fragility]          # 15m: fragility lost 0.008 IC in the full evaluation; base only
+    4h: [fragility, memory]
+    24h: [fragility]         # 3d: fragility lost 0.021 IC there; base only
+  # Volatility models: one set for every horizon (t 16.7 / 10.4 / 4.4 at 15m / 1h / 4h,
+  # no harm at 24h and 3d). fragility stays out: it made volatility forecasts worse.
+  volatility_families: [leadlag, ranges, liquidity]
+
+research:                  # feature lab (meridian research); test fixed before results
+  horizons: [15m, 1h, 4h, 24h]   # families may add more (memory also tests 3d)
+  hurdle_t: 3.0              # Newey-West t of the daily IC gain (Harvey-Liu-Zhu hurdle)
+  min_better_folds: 4        # of 7 walk-forward folds
+  max_ic_loss: 0.002         # never accept a loss bigger than this on any horizon
+  seeds: 3                   # lab v2: average LightGBM seeds (refit noise faked t=4 in v1)
+  colsample: 1.0             # lab v2: no column sampling, so extra columns do not reshuffle
+                             # trees; a family must also beat every placebo draw's t
 
 paths:
   data_root: ../data

@@ -237,8 +237,281 @@ loaded.
 
 ---
 
+## Milestone 7 - Forecast models and live forecast chart
+
+38. **[your call] Horizons 5m to 3d**, as you chose. Short horizons stay display-only
+    (decision 2). A 3-day horizon is added to the 1h/4h/24h set.
+39. **[default] New dependencies:**
+    - LightGBM 4.7 and MLflow 3.18 (local sqlite at `data/mlflow.db`; no server).
+    - scikit-learn was already present.
+    - MLflow pins python-dateutil to 2.9.0.post0 (it was 4.0.0); nothing else depends on
+      the newer version.
+    - The chart library, TradingView Lightweight Charts 5.4.0 (Apache-2.0), is stored in
+      `src/meridian/predict/static/vendor/` with its license. It was checked against the
+      npm sha512, so it needs no internet or CDN.
+40. **[default] Minute features are separate from the hourly trading features**
+    (`features/minute.py`). There are 46, all scale-free.
+    - Windows up to 60 minutes need every minute.
+    - Longer windows accept up to 5% missing minutes. Otherwise one exchange outage (the
+      longest was 4.7 hours) would blank 7-day features for a week.
+    - The research dataset samples every 5 minutes. Each horizon trains on a coarser
+      grid (5m to 2h apart) so that overlapping targets don't dominate.
+41. **[default] Targets and scoring:**
+    - Models learn volatility-adjusted forward returns (a z-score), as decision 3 says.
+    - They are scored on real forward returns: IC, cross-sectional IC, hit rate, error vs
+      zero.
+    - Walk-forward uses an expanding window with 180-day test periods from 2022-01-01.
+      Training rows are purged so their target ends before the test period starts.
+42. **[default] Calibration.** LightGBM's raw forecasts overstated the size of moves, so
+    their error was worse than predicting zero. Each training window now holds back its
+    last 15%, in two parts separated by the horizon:
+    - the first part chooses the number of trees;
+    - the second fits a scale factor (0 to 1) for the forecast's variation around its
+      mean.
+
+    The model's average drift is dropped: the 2020-21 bull run is not skill. Tests
+    caught two problems in the first version (calibrating on the early-stopping data,
+    and counting drift as signal). Volatility models are not calibrated this way.
+43. **[default] Selection and the "skill" label.** Each horizon uses the model with the
+    best mean IC across test periods. It is labelled "skill" only if that mean is
+    positive, positive in more than half the periods, and has a t-stat of at least 2.
+
+    **Open point:** at 1h and 4h, LightGBM forecast zero in 3 of 7 periods, because
+    calibration found no signal. The ridge/LightGBM average was positive in 7/7 periods
+    with a lower IC. I kept the rule as written rather than tune it after seeing the
+    results. A rule that prefers consistency is a reasonable alternative.
+44. **[default] Live forecasts (`meridian predict run`):**
+    - It polls every 2 s. The forming candle is drawn but never fed to a model.
+    - It predicts 10 s after each minute closes, from 8 days of stored and fetched
+      candles. It also stores new candles, as `meridian live` does; `--no-store`
+      turns that off.
+    - It pushes events to the browser with Server-Sent Events, the one-way "webhook"
+      you asked for. The browser only appends; nothing reloads.
+    - The server binds to 127.0.0.1 and is read-only. Static file paths are checked
+      against traversal.
+    - Forecasts are logged to `data/predictions/<date>.jsonl`.
+45. **[your call] Hold-out vs live data.** Watching live 2026 forecasts means looking at
+    data from the hold-out era. Proposal: fix the one-time hold-out as 2025-01-01 to
+    2026-12-15, evaluated once at the end, and treat everything after that as a
+    separate, ongoing forward test, which the prediction log records.
+
+---
+
+## Research program (feature lab), in progress
+
+Plan approved 2026-12-16 (research only; nothing changes in trading or live forecasts
+until you review). Everything runs on 2020-08-11 to 2024-12-31; the hold-out is not read.
+
+46. **[default] Feature lab (`meridian research run <family>`).** Each candidate family
+    is added to the 46 base features and compared, by walk-forward, with the base alone:
+    daily rank IC difference, Newey-West t, folds better, and the volatility model's daily
+    squared-error gain. Families are computed once and cached.
+47. **[default, revised after a failed control] Lab v2.** The first run included a
+    placebo family of pure noise, which must fail. **It did not:** t = 4.0 at 1h with 6/7
+    folds better, which would have passed. Cause: each fold's predictions come from one
+    fitted model, so randomness in fitting is shared by ~180 days and a day-level t counts
+    it as evidence. Changing only the LightGBM seed gave |t| up to 2.2. Extra columns also
+    reshuffle the 70% column sampling. Fix, fixed before re-running anything:
+    - every lab model averages 3 seeds;
+    - no column sampling in the lab (`colsample_bytree` 1.0);
+    - three independent placebo draws; a family must beat t >= 3 *and* every placebo's t
+      at that horizon, with >= 4/7 folds better.
+    The v1 results (seen for 8 families) are discarded; all families are re-run on v2.
+    Adoption still goes through the full `models evaluate` (Stage 6), with the production
+    settings.
+48. **[result] Dynamic model averaging (`meridian research models`): rejected.** Online
+    weights for zero/ridge/LightGBM spread almost evenly (about 1/3 each), because
+    day-to-day log scores barely separate weak models. Daily IC fell at every horizon
+    (for example 4h: 0.081 -> 0.025, t -8.9). Kept as code, not used. This answers entry
+    43 partly: averaging the models does not beat picking one.
+49. **[result] Adaptive conformal bands: a clear win for the chart's band.** The fixed
+    +-1 sigma band covered 65-77% instead of 68%, and some months were off by 12-18
+    points at 1h-24h (the volatility model's sigma is too wide on average). Adaptive
+    conformal inference (Gibbs & Candes) hit 68.3% at 5m-4h with every month within
+    1 point (24h: 67.3%, worst month 4.4 points; 3d: worse, too few independent
+    outcomes). Proposed for the live chart in Stage 6: band = forecast +- k x sigma, with
+    k updated from matured outcomes (typically 0.8-1.1).
+50. **[default] New research data (`meridian bulk`).** From data.binance.vision only, each
+    file SHA-256 checked, resumable, stopped at 2024-12-31 (the command refuses later
+    dates):
+    - spot trades for BTC and ETH, reduced to per-minute order-flow summaries (whale
+      size thresholds come from the previous month, so they are point-in-time). One
+      month reconciled exactly with the stored candles' volume and taker-buy volume;
+    - perp premium index, perp 1m candles, funding, and 5-minute open interest/long-short
+      metrics, all coins. Historical test only: the live futures API is geo-blocked here
+      (HTTP 451) and we do not work around it. Metrics are treated as known 5 minutes
+      after their timestamp.
+51. **[default] Hawkes reflexivity estimate.** It uses the Fano factor of 1-minute trade
+    counts. With 10-second bins, a unit test on a simulated Hawkes process (true n = 0.5)
+    gave 0.11. Bins must be long next to the excitation memory, so the feature is a
+    relative gauge, not an exact estimate.
+
+55. **[result] Feature lab v2, all 18 families (2022-2024 walk-forward).**
+    - **Return forecasts:** only `fragility` passes, at 1h: t 5.17, 5/7 folds, against
+      a noise bar of 3.52, with no loss elsewhere. It is five cheap stress gauges:
+      absorption ratio over 24h and 7d and its change, market lag-1 autocorrelation,
+      and variance trend. It was added as the control for `topology`; topology itself
+      did not pass (larger average gains at 4h-24h but only 3/7 folds).
+    - **`memory`** wins at 1h and 4h but loses at 24h and 3d, so it fails as written.
+      Each horizon has its own model, so a per-horizon rule would accept it. That is
+      your call, and changing the rule after seeing results weakens the test.
+    - **Volatility model:** `leadlag` (t 11.7 at 15m), `ranges` (t 12.2 / 8.3 / 4.8 at
+      15m / 1h / 4h) and `liquidity` (t 6.2 / 4.1 / 3.3) are clear wins. Noise reached
+      at most |t| 2.5.
+    - **Fail:** efficiency, signature, clocks, liquidity (for returns), bocpd, hmm,
+      jumpmodel, wasserstein, kalman, topology, trades.
+    - **`derivatives`** fails: +0.015 at 24h (5/7) but -0.007 at 1h (t -5.4). Open
+      interest starts in 2021-12 for 4 of 5 coins; a 2022+-only test would be the fair
+      re-check, if you want one.
+56. **[default] Ten noise draws.** With three draws, placebo #1 itself "passed" at 1h
+    (t 3.52 against the other two). Seven more draws (placebo4-10) were run to estimate
+    the null's tail before trusting `fragility`.
+57. **[result] Noise null, ten draws.** No draw passes. The largest return gains are
+    t 3.52 (placebo #1) and 3.23 (#5), both at 1h. `fragility`'s 5.17 clears every draw,
+    so it is treated as real. On volatility, noise reached |t| 3.9 (placebo #8, 1h), so
+    volatility gains near t 3.3 (leadlag 1h, liquidity 4h) are not distinguishable from
+    chance. The large ones (t 4-12) stand.
+58. **[result] Pruning and compression bake-off (base + fragility, 51 features).**
+    Each variant was fitted inside every training window
+    (`data/research/compress/20261217T051724Z`).
+    - **Every "replace" variant is clearly worse at every horizon:** PCA, PLS, kernel PCA,
+      MLP bottleneck and UMAP lose 0.01-0.14 IC, with t from -2.5 to -21.
+    - **Cluster pruning** is worse at 1h (t -3.4) and 4h. Its +0.029 at 24h holds in
+      only 2/7 folds; it kept as few as 6 of 51 features in some folds.
+    - **Of the "augment" variants**, only PCA is non-inferior (24h +0.009, t 3.2, but
+      3/7 folds). That misses the 4/7 rule, so by the pre-registered rule the simpler
+      set wins.
+    - **Conclusion:** keep all features. Decision 4 (no dimension reduction) is
+      confirmed by evidence.
+
+### Stage 6: adoption (you delegated the choices on 2026-12-17: "pick what you think will
+### produce the best edge, but also experiment in case your assumptions are wrong")
+
+59. **[default] Picks, and the rules that can overturn them, fixed before the
+    confirmation run** (`experiments/stage6_confirm.py`):
+    - **Returns:** add `fragility`, the only family that passed. The lab tested it on
+      15m-24h only; it is used at 3d unless it loses more than 0.002 IC there.
+    - **`memory`, per horizon:** re-tested on top of fragility. It is adopted at a
+      horizon only with t ≥ 3.52 (the highest of ten noise draws, stricter than the
+      original 3.0) and at least 4/7 test periods better. Allowing per-horizon adoption
+      after seeing results weakens the test; the stricter bar is the price.
+    - **Volatility:** `leadlag` + `ranges` + `liquidity` as a separate feature set for
+      the volatility model. It is adopted if the combined set has t ≥ 3.9 (the noise
+      maximum on volatility) at some horizon and no horizon below t -2. A family stays
+      only if dropping it costs t ≥ 2 somewhere. `fragility` is kept out of the
+      volatility model because alone it made volatility worse (t -5.7 at 15m).
+    - **Not pursued:**
+      - `derivatives` on 2022+: it has no live source (the futures API is geo-blocked),
+        so even a pass could not be used.
+      - `trades`: nothing at any horizon.
+      - Topology, regimes and compression: they failed.
+60. **[default] Entry 43 resolved: select by the daily-IC t-stat.**
+    - Each horizon's return model is now the one with the highest Newey-West t of its
+      daily IC, over about 1,000 test days.
+    - Days on which a model forecasts nothing count as IC 0. Without that, a model that
+      goes silent when unsure looked stronger than it is.
+    - A per-period t over only 7 periods was tried first and rejected: on pure noise it
+      reached t 11 when the period ICs happened to be similar.
+    - On the existing evaluation, LightGBM still wins at 1h and 4h (t 11.4 and 10.2 vs
+      6.8 and 2.2 for the average), even counting its silent periods. The new rule keeps
+      the old choice for a sound reason.
+    - 24h becomes "skill" (ridge/LightGBM average, t 3.9, 5/7 periods positive).
+61. **[default] Entry 45 resolved: the hold-out is frozen as 2025-01-01 to 2026-12-15**,
+    to be evaluated once at the end. Everything after 2026-12-15 is a separate forward
+    test (the live prediction log and paper trading).
+62. **[default] Conformal band width in the live chart.** Each horizon's ±band is the
+    volatility forecast × a scale: the 68.27% quantile of |actual - forecast| / sigma over
+    the last 365 days of walk-forward predictions. A fixed ±1 sigma covered 65-77%. The
+    online adaptive version (research model layer) needs matured live outcomes; it is a
+    later step.
+63. **[default] One new trading rule, fixed before its first run: `forecast_tilt_weekly`.**
+    It is the hourly tilt, recomputed only on Mondays 00:00 UTC (as momentum re-ranks)
+    and held in between. Entry 54 showed the forecasts carry value at near-zero cost, so
+    the question is whether trading about weekly keeps enough of it to beat 0.9% round
+    trips. It is judged against equal weight on the same 2022-2024 backtest. The three
+    Milestone 8 rules are re-run unchanged on the new forecasts.
+64. **[result] Confirmation run** (`experiments/results/stage6_confirm_20261218T022138Z.json`).
+    The rules in entry 59 decide:
+    - **`fragility` for returns at 15m, 1h, 4h and 24h. Not at 3d,** where it lost
+      0.021 IC (t -1.7).
+    - **`memory` for returns at 4h only:** +0.012 on top of fragility, t 3.95, 6/7
+      periods. Elsewhere it is below the bar (1h t 0.8, 24h t 0.1, 3d t 1.0).
+    - **Volatility gets `leadlag` + `ranges` + `liquidity`:** t 16.7 / 10.4 / 4.4 at
+      15m / 1h / 4h, and +0.3 / +0.2 at 24h / 3d (no harm).
+      - Each family earns its place: dropping leadlag costs t 15.3 at 15m, ranges 9.4,
+        liquidity 3.5.
+      - `memory` adds little to volatility (t 1.9-2.6), below the 3.9 bar, so it stays
+        out.
+    - **Untested horizons stay on the base return set:** 5m, 30m and 3d. They get the
+      volatility set, which is global; the new evaluation is checked for any loss there.
+    - **Cost of `memory`:** the live server now keeps 91 days of candles, and a
+      forecast takes about 2 s instead of 0.7 s, within the 10 s it has.
+65. **[result] Adopted, re-evaluated, re-traded.**
+    - **Full walk-forward** (`data/models/evaluations/20261218T023626Z`): IC rose at 1h
+      (0.047 to 0.049, with one more test period active) and at 4h (0.046 to 0.048).
+      The volatility models improved at every horizon, including the untested 5m and
+      30m.
+    - **15m:** in the first full evaluation, fragility *lost* 0.008 IC at 15m (one test
+      period went silent). Its lab gain there had been negligible (t 1.5, 1/7). The
+      lab's own "no horizon loses > 0.002" rule was applied to this production check, so
+      15m is back on the base set. This rule was applied after seeing the result, and is
+      recorded as such.
+    - **Live bundle:** `20261218T024601Z`, 85 features. Band scales are 0.83-1.10.
+    - **Trading** (`data/backtests/20261218T023412Z_research_forecast`, 2022-2024,
+      0.45% per trade):
+      - gate -9.5% (was -28.3%), hold +5.4% (was -7.6%), tilt -13.5% (was -7.3%);
+      - the new `forecast_tilt_weekly` +36.7% (Sharpe 0.45, fees $1,623);
+      - equal weight +76.3% (0.63).
+      **Nothing beats equal weight; forecasts stay display-only.**
+    - **Why** (cost sweep, diagnostic only):
+      - at 0.05%/trade the hourly tilt makes +92% against equal weight's +78%, and the
+        weekly tilt +74%;
+      - at 0.10% the hourly tilt +70%, weekly +68%, equal weight +78%.
+      The edge lives in the first hours after a forecast, and a weekly rebalance arrives
+      after it is gone. The better ICs gave *less* gross tradeable value than the base
+      set (hourly tilt at near-zero cost: +92% vs +128%).
+    - **Ways that could still work, each a new pre-registered test:**
+      - maker (limit) orders at about 0.1%, where the hourly tilt nearly ties;
+      - a forecast-timed entry for trades the baselines make anyway (e.g. delaying
+        momentum's Monday buys by a few hours when the 24h forecast is negative), which
+        costs no extra turnover.
+
+---
+
+## Milestone 8 - Trading on forecasts (research backtest)
+
+52. **[default] Forecast feed from walk-forward predictions.** Backtests use the
+    `models evaluate` out-of-sample predictions (2022-2024), so no backtested decision used
+    a model that had seen its future. Expected return = vol-adjusted forecast x per-minute
+    24h volatility x sqrt(horizon minutes), the same as the live chart. The 24h trading
+    forecast is the "multi-horizon ensemble" of AGENTS.md: non-negative least squares of
+    the realized 24h return on the 1h, 4h and 24h forecasts, refit monthly on matured
+    outcomes only. It found that the 1h forecast, scaled up 6-13x, helps predict 24h
+    returns: the short-term signal persists.
+53. **[finding] Calibrated forecasts rarely exceed costs.** The 24h forecast's spread is
+    about 0.35% against a 0.9% round trip; only 1.4% of hours forecast more than the
+    cost. Decision 1 ("trade only when the expected gain exceeds the cost") therefore
+    rarely trades. Three rules were fixed before testing: the literal gate; a gate on
+    a smoothed forecast x a 7-day hold; and an equal-weight tilt.
+54. **[result] Not adopted.** All three lost money in 2022-2024 at our costs (gate -28%,
+    hold -8%, tilt -7%) while equal weight made +76% and BTC +101%. Diagnostics (not
+    used to choose anything):
+    - at zero cost the forecasts add real value (tilt +128% vs equal weight +89%);
+    - at 0.1% per trade, about the cheapest retail spot pricing, the tilt only ties
+      equal weight, and the other two still lose.
+    The edge exists but is smaller than any realistic cost. Forecasts remain
+    display-only. Options to revisit: a slower use (weekly rebalance, or a filter on
+    momentum picks), stronger features from the research lab, or lower costs (maker
+    orders). Each would be a new, pre-registered test.
+
+---
+
 ## Not done yet (waiting for you)
 
-- Milestones 4-6 are committed (f13c454, a2ada86, 9e271bd on `milestone-4-backtest`).
-  The risk-layer work (4b) is on `milestone-4b-risk-overlay` and is **not committed**.
-- **Milestone 7 (predictive models) not started.** Entry 10 is now answered by 4b.
+- Milestones 4-6 are committed (f13c454, a2ada86, 9e271bd on `milestone-4-backtest`), and
+  4b as e5d1667 on `milestone-4b-risk-overlay`.
+- **Milestones 7 and 8 and the research program are on `milestone-7-models` and are not
+  committed.** Entries 43 and 45 are resolved (60, 61).
+- Still to come for the models: using the 1h/4h/24h forecasts in trading decisions, with
+  the cost gate and a turnover penalty. That includes testing hourly vs more frequent
+  decisions. Nothing traded on a forecast yet.

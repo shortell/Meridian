@@ -3,13 +3,14 @@
 A modular cryptocurrency portfolio research and **paper-trading** system. The project
 specification and roadmap live in [`AGENTS.md`](AGENTS.md).
 
-**Status: Milestone 6 - Dashboard.** Meridian downloads, validates and stores OHLCV
+**Status: Milestone 7 - Forecast models.** Meridian downloads, validates and stores OHLCV
 candles, and builds point-in-time features, forward-return targets and a volume-weighted
 market index. Three baseline strategies turn features into desired weights; a portfolio
 manager applies the risk limits and plans trades with a reason for each. A backtester
 simulates them over history, and a live paper trader runs the same code every hour on
 real prices with simulated fills. A read-only Streamlit dashboard shows the paper
-portfolio, live prices and backtest results. There are no predictive models yet. **Meridian never
+portfolio, live prices and backtest results. Forecast models for 5 minutes to 3 days
+re-predict every minute and are drawn on a live chart; they do not trade yet. **Meridian never
 places real orders:** it has no exchange credentials and no live broker.
 Open questions and assumptions to review are in [`docs/review-log.md`](docs/review-log.md).
 
@@ -32,7 +33,11 @@ uv run meridian decide --strategy momentum --at 2024-06-01T12:00 --holdings BTC=
 uv run meridian backtest        # all strategies vs benchmarks, 2020-08 to 2024 (~3 min)
 uv run meridian paper run       # live paper trading, one decision per hour (Ctrl+C to stop)
 uv run meridian paper status    # paper portfolio: equity, positions, recent fills
-uv run meridian dashboard       # read-only dashboard at http://localhost:8501
+uv run meridian dashboard       # dashboard at http://localhost:8501 (+ live forecast chart)
+uv run meridian models dataset  # minute features + targets for the forecast models (~1 min)
+uv run meridian models evaluate # walk-forward test of every horizon (~15 min)
+uv run meridian models train    # final models for live use (~5 min)
+uv run meridian predict run     # live forecasts alone (the dashboard starts these for you)
 ```
 
 ## Data source
@@ -74,7 +79,12 @@ and `--log-level`.
 | `meridian paper step [--no-sync]` | Makes the decision for the latest hour if it hasn't been made (for schedulers such as Windows Task Scheduler). |
 | `meridian paper status [--fills N]` | Paper portfolio: equity and P&L at the latest price, cash, positions with average cost and unrealized P&L, risk state, recent fills. |
 | `meridian paper reset-kill-switch [--yes]` | After the kill switch halted trading and you have reviewed why: resumes trading and restarts the all-time peak at the current equity. Without `--yes` it only explains what would happen. |
-| `meridian dashboard [--port 8501] [--address localhost] [--headless]` | Opens the read-only Streamlit dashboard. It listens on this PC only by default; `--address 0.0.0.0` shares it on your network. |
+| `meridian models dataset` | Builds the minute-level research dataset (features every 5 minutes, targets for every horizon) from candles before the hold-out. |
+| `meridian models evaluate [--horizons ...] [--no-mlflow]` | Walk-forward test of ridge and LightGBM per horizon on 2022-2024; prints metrics on real forward returns and which model each horizon uses; logs to MLflow. |
+| `meridian models train` | Refits the selected models on all research data and makes them the live bundle. |
+| `meridian models status` | Shows the live bundle and its walk-forward results. |
+| `meridian predict run [--port 8765] [--no-store]` | Live forecasts: re-predicts every horizon each minute and pushes candles and forecasts to the local chart. Display only. |
+| `meridian dashboard [--port 8501] [--address localhost] [--headless] [--no-forecasts]` | Opens the read-only Streamlit dashboard and, if models are trained, starts the live forecasts in the background (log: `data/meta/logs/forecasts.log`). They stop when the dashboard stops; one already running is reused. It listens on this PC only by default; `--address 0.0.0.0` shares it on your network. |
 | `meridian decide [--strategy NAME] [--at TIME] [--holdings BTC=0.3 ...] [--json]` | Shows one decision at a past hour: desired, target and post-trade weights, each trade with its reason, skipped trades and estimated cost. Starts from all cash unless `--holdings` is given. `--json` prints the full audit record. |
 
 ### Running the live collector
@@ -470,7 +480,7 @@ from the same modules the CLI uses.
 | Tab | Shows |
 |---|---|
 | Paper portfolio | Value and P&L, available cash, realized P&L, fees, risk state (with a warning and the reset command if the kill switch halted trading); equity curve and drawdown; allocation incl. cash; daily and cumulative returns; open positions with average cost and unrealized P&L; trade history; every decision with the reason for each trade or skip |
-| Live market | Latest 1m prices for a chosen coin (6-72 h, refreshes every minute) and data age. Model forecasts (5/15/30/60 min) will be drawn here in Milestone 7, display-only |
+| Live market | When `meridian predict run` is running: the live forecast chart (below). Otherwise the stored 1m prices for a chosen coin |
 | Backtests | Pick a saved run: equity curves (log scale) and drawdowns for strategies, variants (e.g. `@no_overlay`) and benchmarks; full metrics table; return by year |
 
 Charts follow a validated colorblind-safe palette:
@@ -483,6 +493,230 @@ Charts follow a validated colorblind-safe palette:
 
 The live price chart only shows what is stored, so run `meridian paper run` (or
 `meridian live`) to keep it current.
+
+## Forecast models (Milestone 7)
+
+Seven horizons, one model set each: **5m, 15m, 30m, 1h, 4h, 24h and 3 days**. They are
+display-only: nothing here places or changes a trade (AGENTS.md section 11, decision 2).
+
+**Minute features** (`src/meridian/features/minute.py`, separate from the hourly trading
+features). There are 46 scale-free features, recomputed for every closed minute:
+
+- returns over 1m to 7d;
+- volatility over 15m to 7d, plus downside share, skew and range;
+- volume, taker-buy imbalance, illiquidity and trade size;
+- BTC- and market-relative returns and correlation;
+- market breadth and dispersion;
+- time of day and week.
+
+Only candles that have closed are used. Windows up to 60 minutes need every minute; longer
+ones tolerate 5% missing, so one exchange outage doesn't blank a 7-day feature for a week.
+
+**Research families** (added in research Stage 6; see "Research program" below). Return and
+volatility models get different extras, because a family can help one and hurt the other.
+They are set under `models` in `config/settings.yaml`:
+
+- return models: `fragility` (absorption ratio, market autocorrelation and variance
+  trend) at 1h, 4h and 24h; `memory` (30-90 day returns, trend strength, distance to 30-
+  and 90-day highs and lows) at 4h. Other horizons use the base set only;
+- volatility models, every horizon: `leadlag` (BTC and market lead-lag, idiosyncratic
+  moves), `ranges` (Parkinson and Rogers-Satchell volatility, jump share, fat tails) and
+  `liquidity` (Corwin-Schultz and Abdi-Ranaldo spread estimates).
+
+**Targets.** Each target looks forward from the close at `t`. Models learn the
+**volatility-adjusted** return: the forward log return divided by vol_24h x sqrt(minutes).
+That is a z-score, so one model design fits every horizon. A volatility model per horizon
+learns how volatile the next period will be relative to the last 24 hours.
+
+**Models** (`src/meridian/models/`):
+
+- ridge (training-window clipping and scaling);
+- LightGBM, heavily regularized, with early stopping;
+- their average;
+- a "predict zero" baseline that all of them must beat.
+
+LightGBM's predictions are calibrated on held-back data at the end of each training
+window, so the size of a forecast is honest. Weak-signal models get the order of moves
+right but overstate their size. The model's constant average drift is not treated as
+skill.
+
+**Walk-forward:** six-month test periods from 2022-01-01 to the hold-out. Each period
+trains on every earlier row whose target was already known (an expanding window, purged
+by the horizon). Models are scored on **real forward returns**: rank correlation (IC),
+cross-sectional IC, hit rate, error vs predicting zero, and per-period stability. Each
+horizon uses its best model. It is labelled **skill** only if its IC is positive in most
+test periods with a t-stat of at least 2; otherwise "no demonstrated skill". "Best" is the
+highest Newey-West t-stat of the daily IC (about 1,000 test days), with days on which a
+model forecasts nothing counted as zero, so going quiet when unsure earns nothing
+(review-log entry 60). Runs are
+saved under `data/models/evaluations/` and logged to MLflow (`data/mlflow.db`; browse with
+`uv run mlflow ui --backend-store-uri sqlite:///data/mlflow.db`).
+
+**Walk-forward results** (2022-01 to 2024-12, 7 six-month periods; run
+`20261218T023626Z`, with the research families). IC is the rank correlation between
+forecast and real forward return; t is the daily-IC t-stat; "hit" is how often a non-zero
+forecast had the right sign; "vol corr" is the volatility model's correlation with
+realized volatility:
+
+| Horizon | Model used | IC | Positive periods | t-stat | Hit | Vol corr | Label |
+|---|---|---|---|---|---|---|---|
+| 5m | LightGBM | 0.046 | 7/7 | 28.0 | 52.2% | 0.579 | skill |
+| 15m | LightGBM | 0.047 | 6/7 | 22.2 | 52.6% | 0.669 | skill |
+| 30m | LightGBM | 0.050 | 6/7 | 22.2 | 52.7% | 0.678 | skill |
+| 1h | LightGBM | 0.049 | 5/7 | 15.4 | 53.0% | 0.665 | skill |
+| 4h | LightGBM | 0.048 | 4/7 | 10.6 | 53.2% | 0.625 | skill |
+| 24h | ridge + LightGBM | 0.020 | 4/7 | 6.1 | 50.9% | 0.616 | skill |
+| 3d | LightGBM | 0.039 | 2/7 | 0.6 | 52.5% | 0.640 | no demonstrated skill |
+
+Against the base-feature run (`20261216T050235Z`): IC rose at 1h (0.047 to 0.049, with one
+more period active) and at 4h (0.046 to 0.048), and the volatility models improved at
+every horizon. The 24h model is new to the "skill" label because the selection statistic
+changed, not because it got much better; its IC is still only 0.02.
+
+Read these modestly:
+
+- An IC of 0.04-0.05 is a real but small edge.
+- Typical forecasts are 0.01-0.2%, well under the 0.9% round-trip cost. That is why they
+  don't trade.
+- At 4h, LightGBM's calibration found no usable signal in 3 of the 7 periods (1h: 2) and
+  forecast exactly zero there. So "4/7 positive" means 4 periods with signal and 3 with
+  no call.
+- Ridge is weaker everywhere (IC about 0.01).
+- The volatility models work well: correlation 0.57-0.67 with realized volatility, and
+  they explain 36-54% more than assuming the last 24 hours repeats.
+- The strongest inputs are recent returns (short-term reversal), time of day and week,
+  and price versus short moving averages.
+
+**Live chart.** `meridian dashboard` starts it; see the Live market tab, or open
+http://localhost:8765 directly. To run it without the dashboard, use `meridian predict run`.
+
+- Every ~2 seconds it polls the latest candles. The candle still forming is shown but
+  never used by a model.
+- About 10 seconds after each minute closes, it recomputes features and predicts every
+  horizon (about 2 s). It keeps 91 days of candles, enough for the longest research
+  family (`memory`, 90 days). Each prediction becomes a price forecast with a band from
+  the volatility model. The band is scaled per horizon so that it covered 68% of outcomes
+  over the last year of walk-forward tests: a plain ±1 sigma covered 65-77% depending on
+  the horizon (review-log entry 62). `meridian models status` shows each horizon's
+  feature families and band scale.
+- Candles and forecasts are **pushed** to the browser (Server-Sent Events), and the chart
+  only appends them. Nothing reloads, and zoom and scroll are kept.
+- Two panels: the next hour on 1m candles, and the next days on 1h candles.
+- Each horizon has a coloured "trail" of where its earlier forecasts said the price would
+  be, drawn at the time they were for, so you can compare them with what happened.
+- A table shows every horizon's latest forecast, range, walk-forward IC and skill label.
+- Every forecast is appended to `data/predictions/<date>.jsonl`, a growing forward-test
+  record.
+- The server listens on this PC only and is read-only. The chart library is TradingView
+  Lightweight Charts 5.4 (Apache-2.0), stored in the repo with its license.
+
+## Trading on forecasts (Milestone 8, research result: not adopted)
+
+`meridian models backtest` backtests three forecast strategies against the baselines and
+benchmarks. It uses the walk-forward forecasts of the latest `models evaluate` run: every
+forecast in 2022-2024 comes from a model trained only on earlier data, so the backtest is
+out-of-sample.
+
+```
+uv run --no-sync meridian models backtest
+```
+
+- **Forecast feed** (`models/feed.py`): expected 24h return = a non-negative stacking of
+  the 1h, 4h and 24h models' forecasts. It is refit each month on outcomes that had
+  already happened.
+- **Strategies** (`strategies/forecast.py`, settings under `strategies.forecast`), all
+  fixed before any result was seen:
+  - `forecast_gate` holds coins with a positive forecast and buys only when the forecast
+    beats the 0.9% round trip (the spec read literally);
+  - `forecast_hold` gates on a smoothed forecast x a 7-day expected hold;
+  - `forecast_tilt` is equal weight tilted toward better forecasts;
+  - `forecast_tilt_weekly` (added in research Stage 6) is the same tilt, recomputed only
+    on Mondays and held between.
+
+Result, 2022-01-01 to 2024-12-30, 0.45% per trade:
+
+| Strategy | Total | Sharpe | Max DD | Fees paid |
+|---|---|---|---|---|
+| forecast_gate | -28.3% | -0.57 | 36.8% | $5,531 |
+| forecast_hold | -7.6% | 0.01 | 44.6% | $2,574 |
+| forecast_tilt | -7.3% | 0.15 | 59.0% | $5,383 |
+| equal_weight | +76.3% | 0.63 | 59.8% | $316 |
+| momentum | +41.5% | 0.49 | 41.8% | $3,481 |
+| BTC buy-and-hold | +100.8% | 0.69 | 67.4% | - |
+
+The forecasts carry real information before costs: at zero cost `forecast_tilt` made
++128% against equal weight's +89%. But that value comes from many small, quick trades.
+At 0.05% fee + 0.05% slippage (0.2% round trip, about the cheapest retail spot pricing)
+the tilt only ties equal weight, and the other two still lose. **No forecast strategy is
+used for trading.** Forecasts stay display-only, as in Milestone 7. See review-log
+entries 52-54.
+
+**Re-run with the research families** (research Stage 6, backtest `20261218T023412Z`,
+same period and costs):
+
+| Strategy | Total | Sharpe | Max DD | Fees paid |
+|---|---|---|---|---|
+| forecast_gate | -9.5% | -0.11 | 36.2% | $3,310 |
+| forecast_hold | +5.4% | 0.18 | 37.8% | $2,703 |
+| forecast_tilt | -13.5% | 0.10 | 58.0% | $5,521 |
+| forecast_tilt_weekly | +36.7% | 0.45 | 58.2% | $1,623 |
+| equal_weight | +76.3% | 0.63 | 59.8% | $316 |
+
+Trading weekly cuts fees by 70% and is the best forecast strategy, but it still trails
+equal weight. A cost sweep (diagnostic only, not used to choose anything) shows why:
+
+| Cost per trade (fee + 0.05% slippage) | forecast_tilt | forecast_tilt_weekly | equal_weight |
+|---|---|---|---|
+| 0.05% (slippage only) | +91.9% | +74.1% | +77.7% |
+| 0.10% | +69.8% | +67.5% | +78.4% |
+| 0.20% | +38.8% | +59.0% | +81.0% |
+
+The value in the forecasts is short-lived. The hourly tilt beats equal weight only when
+trading is almost free, and by Monday's rebalance the 24h forecast is too stale to beat
+equal weight at any cost. The better walk-forward ICs also did not turn into more
+tradeable value: the hourly tilt made +92% before fees with these forecasts, against +128%
+with the base set. **Forecasts remain display-only** (review-log entry 65).
+
+## Research program (feature lab)
+
+A pre-registered search for better inputs (plan and sources: `docs/research-notes.md`;
+every result, including failures: `docs/review-log.md` entries 46-65). Every candidate
+feature family is judged by one harness on the 2022-2024 walk-forward, never on the 2025+
+hold-out:
+
+- the daily IC of base + family against the base set alone, LightGBM averaged over 3
+  seeds;
+- adopted only if the Newey-West t is at least 3.0 *and* above every one of ten
+  pure-noise "placebo" families, better in at least 4 of 7 test periods, and no horizon
+  loses more than 0.002 IC.
+
+```
+uv run --no-sync meridian research list
+uv run --no-sync meridian research run fragility memory
+uv run --no-sync meridian research report
+```
+
+Other commands:
+
+- `research models` compares dynamic model averaging and conformal bands.
+- `research compress` is the pruning and dimension-reduction bake-off.
+- `meridian bulk` downloads checksum-verified Binance public data: trades, funding,
+  premium index, open interest. It covers research dates only.
+
+Outcome:
+
+- **Adopted for returns:** `fragility`.
+- **Adopted for volatility:** `leadlag`, `ranges` and `liquidity`.
+- **Adopted at 4h only:** `memory`, after a stricter re-test.
+- **Not adopted:** trade-level flow, derivatives positioning, topology (TDA), Bayesian
+  changepoints, HMM and jump-model regimes, Wasserstein regimes, Kalman filters, path
+  signatures, efficiency gauges and event clocks.
+- **Dimension reduction:** every method lost to keeping all features. That includes
+  pruning, PCA, PLS, kernel PCA, an MLP bottleneck and UMAP.
+- **Model averaging:** dynamic model averaging lost to the single selected model.
+- **Uncertainty bands:** conformal bands fixed the band coverage and are used live.
+
+`experiments/stage6_confirm.py` re-tests the winners together before adoption.
 
 ## Querying with DuckDB
 
@@ -584,7 +818,17 @@ Unit tests cover:
   stale data; the strategy-switch guard; paper-only guards; and the `paper` CLI;
 - dashboard: drawdown and daily series, paper and backtest views, allocation summing to
   100%, colors fixed per entity under filtering, chart specs, and a headless render of
-  the whole app with a real paper portfolio and backtest run.
+  the whole app with a real paper portfolio and backtest run;
+- minute features: hand-checked values, no look-ahead (truncating the future changes
+  nothing), scale-free, strict short windows and tolerant long ones around gaps, targets
+  forward-only;
+- models: calibration, ridge preprocessing fit on training data only, a planted signal
+  found and pure noise shrunk to nothing, walk-forward folds and the purge (training rows
+  counted exactly), noise not labelled skill, bundle save/load;
+- live forecasts: gap backfill, forming candles kept out of the models, a live forecast
+  equal to a from-scratch computation on data closed by that minute, the grace period,
+  restart restoring forecast trails, and the stream server (routes, path traversal
+  blocked, events pushed).
 
 Integration tests download three hours of real 1m data for all five assets and check:
 
@@ -627,4 +871,7 @@ Integration tests download three hours of real 1m data for all five assets and c
 4. **Backtesting engine, metrics and benchmarks** (done)
 5. **Paper broker and live paper-trading loop** (done)
 6. **Streamlit dashboard** (done)
-7. Predictive models (linear and LightGBM, walk-forward evaluation, MLflow)
+7. **Forecast models and live forecast chart** (done; display only)
+8. **Trading on forecasts** (done as research: costs erase the edge; not adopted)
+9. **Research program: new features and models** (done; four families adopted into the
+   forecast models; forecasts still display-only)

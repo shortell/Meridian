@@ -11,12 +11,17 @@ Commands:
     decide    show one strategy decision (targets, trades, reasons) at a past time
     backtest  simulate strategies over history and compare them with benchmarks
     paper     live paper trading: run | step | status (simulated fills only)
+    models    forecast models: dataset | evaluate | train | status
+    predict   live forecasts every minute, streamed to a local chart (display only)
+    bulk      research-only archives (trades, perp basis, funding, open interest)
+    research  feature lab: list | run | report | models | compress (research data)
     dashboard open the read-only Streamlit dashboard
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 import sys
 import time
@@ -349,6 +354,53 @@ def _fmt_metrics(metrics: pd.DataFrame) -> str:
     return out.to_string()
 
 
+def cmd_models_backtest(app: App, args: argparse.Namespace) -> int:
+    """Forecast strategies vs baselines over the out-of-sample forecast window."""
+    from meridian.backtesting import load_market_data
+    from meridian.backtesting.run import load_index_level, run_strategies, save_run
+    from meridian.features.build import load_features
+    from meridian.models.feed import forecast_table
+    from meridian.models.run import latest_evaluation
+    from meridian.strategies.baselines import FORECAST_STRATEGY_NAMES, STRATEGY_NAMES
+
+    settings = app.settings
+    try:
+        ev = latest_evaluation(settings)
+        features = load_features(settings, include_holdout=False)
+    except FileNotFoundError as exc:
+        print(exc)
+        return 1
+    table, weights = forecast_table(ev)
+    for df in (features, table):
+        df["time"] = df["time"].astype("datetime64[ns, UTC]")
+    features = features.merge(table, on=["time", "asset"], how="left", validate="one_to_one")
+    start = table["time"].min()
+    end = min(table["time"].max() + pd.Timedelta(hours=1),
+              pd.Timestamp(settings.features.holdout_start))
+    names = args.strategies or [*FORECAST_STRATEGY_NAMES, *STRATEGY_NAMES]
+    market = load_market_data(app.processed, settings, sorted(features["asset"].unique()))
+    print(f"Forecasts from evaluation {ev.name} (out-of-sample walk-forward), "
+          f"{start:%Y-%m-%d} -> {end:%Y-%m-%d}")
+    run = run_strategies(settings, names, features, market,
+                         index_level=load_index_level(settings), start=start, end=end)
+    print(f"\nResearch backtest {run.start:%Y-%m-%d %H:%M} -> {run.end:%Y-%m-%d %H:%M} UTC, "
+          f"costs {settings.costs.one_way:.2%} per trade ({run.seconds:.0f}s)\n")
+    print(_fmt_metrics(run.metrics))
+    if len(run.periods):
+        tab = run.periods.pivot(index="period", columns="name", values="return")
+        order = [*run.results, *run.benchmarks.columns]
+        tab = tab[[c for c in order if c in tab.columns]]
+        print("\nReturn by period:")
+        print(tab.map(lambda v: "" if pd.isna(v) else f"{v:+.1%}").to_string())
+    if not args.no_save:
+        out = save_run(run, settings, "forecast")
+        weights.rename_axis("refit").reset_index().to_csv(out / "ensemble_weights.csv",
+                                                          index=False)
+        (out / "forecast_source.txt").write_text(ev.name, encoding="utf-8")
+        print(f"\nSaved to {out}")
+    return 0
+
+
 def cmd_backtest(app: App, args: argparse.Namespace) -> int:
     from meridian.backtesting import load_market_data
     from meridian.backtesting.run import load_index_level, run_strategies, save_run
@@ -392,6 +444,254 @@ def cmd_backtest(app: App, args: argparse.Namespace) -> int:
         print(table.map(lambda v: "" if pd.isna(v) else f"{v:+.1%}").to_string())
     if not args.no_save:
         print(f"\nSaved to {save_run(run, settings, args.label or '')}")
+    return 0
+
+
+# ----------------------------------------------------------------------------- models
+BULK_DEFAULT_SYMBOLS = {"trades": ["BTC", "ETH"]}
+
+
+def cmd_bulk(app: App, args: argparse.Namespace) -> int:
+    from meridian.ingestion import bulk
+
+    holdout = pd.Timestamp(app.settings.features.holdout_start)
+    end = pd.Timestamp(args.end) if args.end else holdout - pd.Timedelta(days=1)
+    if end.tz is None:
+        end = end.tz_localize("UTC")
+    if end >= holdout:
+        print(f"error: research data must end before the hold-out ({holdout.date()})",
+              file=sys.stderr)
+        return 2
+    datasets = args.datasets or list(bulk.DATASETS)
+    for ds in datasets:
+        assets = args.assets or BULK_DEFAULT_SYMBOLS.get(ds, app.settings.ingestion.assets)
+        for asset in assets:
+            symbol = f"{asset.upper()}USDT"
+            kind = bulk.DATASETS[ds].period
+            start = args.start or ("2020-08" if kind == "monthly" else "2020-08-11")
+            stop = end.strftime("%Y-%m") if kind == "monthly" else end.strftime("%Y-%m-%d")
+            res = bulk.sync(app.settings.paths.data_root, ds, symbol, start, stop)
+            print(f"{ds:<8} {symbol:<8} {res['done']} files ready, {res['missing']} not "
+                  f"published", flush=True)
+    return 0
+
+
+def cmd_research_list(app: App, args: argparse.Namespace) -> int:
+    from meridian.features.families import FAMILIES
+
+    for fam in sorted(FAMILIES.values(), key=lambda f: (f.stage, f.name)):
+        extra = f" (+{', '.join(fam.extra_horizons)})" if fam.extra_horizons else ""
+        print(f"stage {fam.stage}  {fam.name:<12} {len(fam.names):>2} features, "
+              f"lookback {fam.lookback}{extra}: {fam.description}")
+        if args.verbose:
+            for name, desc in fam.features.items():
+                print(f"             {name:<22} {desc}")
+    return 0
+
+
+def cmd_research_compress(app: App, args: argparse.Namespace) -> int:
+    from meridian.models.dataset import research_panel
+    from meridian.research import compress
+
+    res = compress.run(app.settings, args.variants, args.families,
+                       lambda: research_panel(app.processed, app.settings),
+                       horizons=args.horizons)
+    print("Compression vs the full feature pool (daily IC gain, t, folds better):")
+    for v, rows in res["rows"].items():
+        cells = "  ".join(f"{h} {r['returns']['ic_gain']:+.4f} (t {r['returns']['t']:+.1f}, "
+                          f"{r['returns']['folds_better']}/{r['returns']['folds']})"
+                          for h, r in rows.items())
+        vd = res["verdicts"][v]
+        tag = ("BETTER " + ",".join(vd["better_on"]) if vd["better_on"] and vd["non_inferior"]
+               else "non-inferior" if vd["non_inferior"] else "worse")
+        print(f"  {v:<14} {cells}  -> {tag}")
+    print(f"Saved to {res['path']}")
+    return 0
+
+
+def cmd_research_run(app: App, args: argparse.Namespace) -> int:
+    from meridian.models.dataset import research_panel
+    from meridian.research import lab
+
+    groups = [[f] for f in args.families] if not args.together else [args.families]
+    for fams in groups:
+        res = lab.run(app.settings, fams, lambda: research_panel(app.processed, app.settings),
+                      horizons=args.horizons, log_mlflow=not args.no_mlflow)
+        _print_lab(lab.table({"label": res.label, "rows": res.rows}), {res.label: res.verdict})
+        print(f"Saved to {res.path}\n")
+    return 0
+
+
+def cmd_research_report(app: App, args: argparse.Namespace) -> int:
+    from meridian.research import lab
+
+    try:
+        tab, verdicts = lab.report(app.settings)
+    except FileNotFoundError as exc:
+        print(exc)
+        return 1
+    _print_lab(tab, verdicts)
+    return 0
+
+
+def cmd_research_models(app: App, args: argparse.Namespace) -> int:
+    from meridian.research import model_layer
+
+    try:
+        results, out = model_layer.run(app.settings)
+    except FileNotFoundError as exc:
+        print(exc)
+        return 1
+    print("Dynamic model averaging vs the current per-horizon choice (2022-2024 walk-forward):")
+    for h, r in results.items():
+        m = r["models"]
+        print(f"  {h:>4}: selected={r['selected_model']:<8} daily IC "
+              f"{m['selected']['daily_ic']:+.4f} r2 {m['selected']['r2_vs_zero']:+.4f} | DMA "
+              f"{m['dma']['daily_ic']:+.4f} r2 {m['dma']['r2_vs_zero']:+.4f} "
+              f"(t {r['dma_vs_selected_t']:+.2f}) weights {r['mean_weights']}")
+    print("\n68% band coverage (fixed +-1 sd vs adaptive conformal):")
+    for h, r in results.items():
+        f, a = r["bands"]["fixed_1sd"], r["bands"]["adaptive"]
+        print(f"  {h:>4}: fixed {f['coverage']:.1%} (worst month off by "
+              f"{f['worst_month_gap']:.1%}) | adaptive {a['coverage']:.1%} (worst month "
+              f"{a['worst_month_gap']:.1%}, k ~ {r['bands']['adaptive_k_median']:.2f})")
+    print(f"Saved to {out}")
+    return 0
+
+
+def _print_lab(tab: pd.DataFrame, verdicts: dict[str, dict]) -> None:
+    cols = ["ic_base", "ic_cand", "ic_gain", "t", "folds_better", "vol_r2_base",
+            "vol_r2_cand", "vol_t", "new_gain_share"]
+    with pd.option_context("display.width", 200, "display.max_columns", 20,
+                           "display.float_format", "{:.4f}".format):
+        print(tab[cols].to_string())
+    for label, v in verdicts.items():
+        state = "PASSES" if v["passes"] else "fails"
+        detail = f"wins at {', '.join(v['winning_horizons'])}" if v["winning_horizons"] \
+            else "no horizon clears the hurdle"
+        if v["losing_horizons"]:
+            detail += f"; loses IC at {', '.join(v['losing_horizons'])}"
+        if v["volatility_winning_horizons"]:
+            detail += f"; volatility helped at {', '.join(v['volatility_winning_horizons'])}"
+        print(f"  {label}: {state} ({detail})")
+
+
+def cmd_models_dataset(app: App, args: argparse.Namespace) -> int:
+    from meridian.models.dataset import build_dataset
+
+    out = build_dataset(app.processed, app.settings)
+    manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
+    print(f"Built {manifest['rows']:,} rows x {len(manifest['features'])} minute features, "
+          f"one per asset every {manifest['sample_every']} "
+          f"({manifest['time_range'][0][:16]} -> {manifest['time_range'][1][:16]} UTC), "
+          f"targets for {', '.join(manifest['horizons'])}, in {manifest['seconds']:.0f}s")
+    print(f"Written to {out}")
+    return 0
+
+
+def _print_evaluation(results: dict, selection: dict) -> None:
+    from meridian.models.run import metrics_table
+
+    table = metrics_table(results)
+    shown = table[["ic", "ic_xs", "hit", "coverage", "r2_vs_zero", "ic_t", "min_fold_ic",
+                   "max_fold_ic"]]
+    print(shown.to_string(float_format=lambda v: f"{v:.4f}", na_rep="-"))
+    print("\nSelected per horizon (live forecasts; under 24h they are display-only):")
+    for h, sel in selection.items():
+        print(f"  {h:>4}: {sel['model']:<8} mean fold IC {sel['mean_fold_ic']:+.4f}, "
+              f"positive in {sel['positive_folds']} folds, t {sel['ic_t']}  "
+              f"{'SKILL' if sel['skill'] else 'no demonstrated skill'}")
+
+
+def cmd_models_evaluate(app: App, args: argparse.Namespace) -> int:
+    from meridian.models.dataset import research_panel
+    from meridian.models.run import evaluate, rescore
+
+    if args.rescore:
+        ev = rescore(app.settings, log_mlflow=not args.no_mlflow)
+        print(f"Re-scored {ev.path.name} from its saved predictions:\n")
+        _print_evaluation(ev.results, ev.selection)
+        return 0
+    horizons = args.horizons or app.settings.models.horizons
+    unknown = set(horizons) - set(app.settings.models.horizons)
+    if unknown:
+        print(f"error: horizons not in models.horizons: {sorted(unknown)}", file=sys.stderr)
+        return 2
+    ev = evaluate(app.settings, horizons, log_mlflow=not args.no_mlflow,
+                  panel=lambda: research_panel(app.processed, app.settings))
+    print("Walk-forward on research data (2025+ hold-out untouched); metrics on real "
+          "forward returns:\n")
+    _print_evaluation(ev.results, ev.selection)
+    print(f"\nSaved to {ev.path}")
+    return 0
+
+
+def cmd_models_train(app: App, args: argparse.Namespace) -> int:
+    from meridian.models.dataset import research_panel
+    from meridian.models.run import train_final
+
+    out = train_final(app.settings,
+                      panel=lambda: research_panel(app.processed, app.settings))
+    print(f"Trained final models on all research data; live bundle {out.name} saved to {out}")
+    return 0
+
+
+def cmd_models_status(app: App, args: argparse.Namespace) -> int:
+    from meridian.models.run import latest_evaluation, load_bundle
+
+    try:
+        bundle = load_bundle(app.settings)
+    except FileNotFoundError as exc:
+        print(exc)
+        return 1
+    m = bundle.manifest
+    print(f"Live bundle {bundle.version} (trained {m['created_at']}, data before "
+          f"{m['trained_through'][:10]}, evaluation {m['evaluation']}, "
+          f"{len(bundle.features)} features)")
+    for h, info in m.get("horizon_features", {}).items():
+        print(f"  {h:>4}: returns + {', '.join(info['returns']) or 'base only'}; volatility "
+              f"+ {', '.join(info['volatility']) or 'base only'}; band x{info['band_scale']}")
+    ev = json.loads((latest_evaluation(app.settings).parent / m["evaluation"]
+                     / "evaluation.json").read_text(encoding="utf-8"))
+    _print_evaluation(ev["results"], ev["selection"])
+    return 0
+
+
+# ---------------------------------------------------------------------------- predict
+def cmd_predict_run(app: App, args: argparse.Namespace) -> int:
+    from meridian.ingestion.live import LiveCollector
+    from meridian.models.run import load_bundle
+    from meridian.predict.live import LivePredictor
+    from meridian.predict.server import Broadcaster, ForecastServer
+
+    settings = app.settings
+    try:
+        bundle = load_bundle(settings)
+    except FileNotFoundError as exc:
+        print(exc)
+        return 1
+    persist = None
+    if not args.no_store:
+        collector = LiveCollector(settings, app.make_source(), raw=app.raw,
+                                  processed=app.processed, log=app.log, lock=app.lock,
+                                  timeframes=["1m"])
+        persist = lambda: collector.run_cycle(["1m"])  # noqa: E731
+        print("Bringing stored 1m candles up to date ...")
+        persist()
+    broadcaster = Broadcaster()
+    predictor = LivePredictor(settings, app.processed, app.make_source(), bundle,
+                              publish=broadcaster.publish, persist=persist)
+    predictor.warm_up()
+    server = ForecastServer(predictor.snapshot, broadcaster, host=args.address,
+                            port=args.port or settings.models.live_port).start()
+    print(f"Live forecasts with model bundle {bundle.version} (display only; no trading).")
+    print(f"Chart: {server.url}   (also in the dashboard's Live market tab). Ctrl+C to stop.")
+    try:
+        predictor.run()
+    except KeyboardInterrupt:
+        print("\nStopped.")
+    finally:
+        server.close()
     return 0
 
 
@@ -513,6 +813,8 @@ def cmd_dashboard(app: App, args: argparse.Namespace) -> int:
         return 2
     env = dict(os.environ)
     env["MERIDIAN_CONFIG"] = str(resolve_config_path(args.config).resolve())
+    env.setdefault("PYTHONIOENCODING", "utf-8")
+    forecasts = None if args.no_forecasts else _start_forecasts(app, env)
     cmd = [sys.executable, "-m", "streamlit", "run", str(DASHBOARD_APP),
            "--server.port", str(args.port), "--server.address", args.address,
            "--server.headless", str(args.headless).lower(),
@@ -521,6 +823,56 @@ def cmd_dashboard(app: App, args: argparse.Namespace) -> int:
         return subprocess.call(cmd, env=env)
     except KeyboardInterrupt:
         return 0
+    finally:
+        if forecasts is not None:
+            _stop_tree(forecasts)
+
+
+def _stop_tree(proc) -> None:
+    """Stop a child process and its children. On Windows the venv's python.exe is a
+    launcher that starts the real interpreter, so terminating it alone would orphan it."""
+    import subprocess
+
+    if proc.poll() is not None:
+        return
+    if sys.platform == "win32":
+        subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                       capture_output=True, check=False)
+    else:
+        proc.terminate()
+    try:
+        proc.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+
+
+def _start_forecasts(app: App, env: dict[str, str]):
+    """Start ``meridian predict run`` in the background for the dashboard's live chart.
+
+    Skipped if one is already running (e.g. started by hand) or no models are trained.
+    Its output goes to a log file so it doesn't mix with the dashboard's.
+    """
+    import subprocess
+
+    from meridian.predict.server import is_running
+
+    settings = app.settings
+    port = settings.models.live_port
+    if is_running(port):
+        print(f"Live forecasts already running at http://localhost:{port}", flush=True)
+        return None
+    if not (settings.paths.models_dir / "current.txt").exists():
+        print("Live forecasts not started: no trained models (run `meridian models train`).",
+              flush=True)
+        return None
+    log_path = settings.paths.log_dir / "forecasts.log"
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(log_path, "ab") as log:
+        proc = subprocess.Popen([sys.executable, "-m", "meridian", "predict", "run"],
+                                env=env, stdout=log, stderr=subprocess.STDOUT)
+    print(f"Live forecasts starting in the background (chart ready in ~15 s, log: {log_path}).",
+          flush=True)
+    return proc
 
 
 # ------------------------------------------------------------------------------ parser
@@ -580,6 +932,72 @@ def build_parser() -> argparse.ArgumentParser:
                     help="also use hold-out data (final evaluation only)")
     fp.set_defaults(func=cmd_features_report)
 
+    p = sub.add_parser("models", help="forecast models: dataset, evaluate, train, status")
+    msub = p.add_subparsers(dest="models_command", required=True)
+    mp = msub.add_parser("dataset", help="minute features + targets for all horizons")
+    mp.set_defaults(func=cmd_models_dataset)
+    mp = msub.add_parser("evaluate", help="walk-forward evaluation on research data")
+    mp.add_argument("--horizons", nargs="+", metavar="H", help="subset, e.g. 1h 24h")
+    mp.add_argument("--no-mlflow", action="store_true", help="don't log to MLflow")
+    mp.add_argument("--rescore", action="store_true",
+                    help="recompute metrics of the latest evaluation (no retraining)")
+    mp.set_defaults(func=cmd_models_evaluate)
+    mp = msub.add_parser("train", help="fit the selected models on all research data")
+    mp.set_defaults(func=cmd_models_train)
+    mp = msub.add_parser("status", help="show the live model bundle and its evaluation")
+    mp.set_defaults(func=cmd_models_status)
+    mp = msub.add_parser("backtest", help="forecast strategies vs baselines on the "
+                                          "out-of-sample walk-forward forecasts (2022-2024)")
+    mp.add_argument("strategies", nargs="*", help="default: the 3 forecast strategies "
+                                                  "and the 3 baselines")
+    mp.add_argument("--no-save", action="store_true")
+    mp.set_defaults(func=cmd_models_backtest)
+
+    p = sub.add_parser("predict", help="live forecasts streamed to a local chart")
+    psub2 = p.add_subparsers(dest="predict_command", required=True)
+    pp2 = psub2.add_parser("run", help="re-predict every minute until stopped")
+    pp2.add_argument("--port", type=int, default=0, help="default: models.live_port (8765)")
+    pp2.add_argument("--address", default="127.0.0.1",
+                     help="interface to listen on (default: this PC only)")
+    pp2.add_argument("--no-store", action="store_true",
+                     help="don't save candles to the store (forecasting only)")
+    pp2.set_defaults(func=cmd_predict_run)
+
+    p = sub.add_parser("bulk", help="research-only archives from data.binance.vision "
+                                    "(trades, perp premium/klines, funding, metrics)")
+    p.add_argument("--datasets", nargs="+", choices=("trades", "premium", "perp", "funding",
+                                                     "metrics"))
+    p.add_argument("--assets", nargs="+", help="default: BTC ETH for trades, else all")
+    p.add_argument("--start", help="first month (YYYY-MM) or day (YYYY-MM-DD)")
+    p.add_argument("--end", help="last day; must be before the hold-out start")
+    p.set_defaults(func=cmd_bulk)
+
+    p = sub.add_parser("research", help="feature lab: test candidate feature families")
+    rsub = p.add_subparsers(dest="research_command", required=True)
+    rp = rsub.add_parser("list", help="list candidate feature families")
+    rp.add_argument("-v", "--verbose", action="store_true", help="list every feature")
+    rp.set_defaults(func=cmd_research_list)
+    rp = rsub.add_parser("run", help="walk-forward test of families against the base set")
+    rp.add_argument("families", nargs="+", help="family names (see `research list`)")
+    rp.add_argument("--horizons", nargs="+", metavar="H",
+                    help="default: research.horizons (+ each family's extras)")
+    rp.add_argument("--together", action="store_true",
+                    help="test the families as one candidate instead of one by one")
+    rp.add_argument("--no-mlflow", action="store_true", help="don't log to MLflow")
+    rp.set_defaults(func=cmd_research_run)
+    rp = rsub.add_parser("report", help="latest lab result of every family")
+    rp.set_defaults(func=cmd_research_report)
+    from meridian.research.compress import VARIANTS
+    rp = rsub.add_parser("compress", help="pruning / dimension-reduction bake-off")
+    rp.add_argument("variants", nargs="+", choices=sorted(VARIANTS))
+    rp.add_argument("--families", nargs="*", default=[],
+                    help="candidate families to add to the pool before compressing")
+    rp.add_argument("--horizons", nargs="+")
+    rp.set_defaults(func=cmd_research_compress)
+    rp = rsub.add_parser("models", help="model averaging and conformal bands on the "
+                                        "latest walk-forward predictions")
+    rp.set_defaults(func=cmd_research_models)
+
     p = sub.add_parser("decide", help="show one strategy decision at a past time")
     p.add_argument("--strategy", default="equal_weight",
                    choices=("equal_weight", "momentum", "volatility_adjusted"))
@@ -625,6 +1043,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--address", default="localhost",
                    help="interface to listen on (default: this PC only; 0.0.0.0 = your LAN)")
     p.add_argument("--headless", action="store_true", help="don't open a browser")
+    p.add_argument("--no-forecasts", action="store_true",
+                   help="don't start the live forecasts in the background")
     p.set_defaults(func=cmd_dashboard)
     return parser
 
@@ -637,7 +1057,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"error: could not load settings: {exc}", file=sys.stderr)
         return 2
     level = args.log_level or settings.logging.level
-    logged = ("ingest", "live", "process", "features", "backtest", "paper")
+    logged = ("ingest", "live", "process", "features", "backtest", "paper", "models", "predict",
+              "research", "bulk")
     log_dir = settings.paths.log_dir if args.command in logged else None
     configure_logging(level, log_dir, name=args.command)
     app = App.from_settings(settings)

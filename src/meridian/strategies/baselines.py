@@ -128,9 +128,15 @@ def build_strategy(name: str, settings: Settings) -> Strategy:
         "momentum": lambda: Momentum(cfg.momentum),
         "volatility_adjusted": lambda: VolatilityAdjusted(cfg.volatility_adjusted),
     }
+    from meridian.strategies.forecast import RULES, ForecastStrategy
+    for rule in RULES:
+        builders[f"forecast_{rule}"] = lambda rule=rule: ForecastStrategy(rule, cfg.forecast)
     if name not in builders:
         raise ValueError(f"unknown strategy {name!r}; choose from {', '.join(builders)}")
     return builders[name]()
 
 
 STRATEGY_NAMES = ("equal_weight", "momentum", "volatility_adjusted")
+# Need forecast columns (``meridian models backtest`` adds them from walk-forward models).
+FORECAST_STRATEGY_NAMES = ("forecast_gate", "forecast_hold", "forecast_tilt",
+                           "forecast_tilt_weekly")

@@ -143,6 +143,8 @@ def test_app_renders_every_tab(env, monkeypatch):
     from streamlit.testing.v1 import AppTest
 
     monkeypatch.setenv("MERIDIAN_CONFIG", str(env["cfg"]))
+    # A live forecast server running on this machine would replace the stored-price view.
+    monkeypatch.setattr("meridian.predict.server.is_running", lambda *a, **k: False)
     at = AppTest.from_file(str(APP), default_timeout=120).run()
     assert not at.exception, [e.value for e in at.exception]
     labels = [m.label for m in at.metric]
