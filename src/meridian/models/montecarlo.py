@@ -218,14 +218,17 @@ def simulate_returns(model: Any, W0: np.ndarray, minute0: np.ndarray, steps: int
                      n_paths: int, rng: np.random.Generator, *, residuals: np.ndarray,
                      noise: str = "bootstrap", noise_scale: float = 1.0,
                      window_noise_sd: np.ndarray | float = 0.0,
-                     use_model: bool = True, step: int = 1) -> np.ndarray:
+                     use_model: bool = True, step: int = 1,
+                     sig_cap: float = 0.0) -> np.ndarray:
     """Cumulative log-return paths, shape (starts, n_paths, steps + 1), first column 0.
 
     ``W0``: (starts, n) windows of real bar returns (last column most recent);
     ``minute0``: (starts,) decision time of each start in UTC minutes since 1970 (a
     minute of the day is enough for steps under an hour); ``step``: bar size in minutes,
     the clock advances by it each step. ``use_model=False`` gives the no-forecast control
-    (same noise, zero drift).
+    (same noise, zero drift). ``sig_cap`` > 0 caps the volatility that sizes each step at
+    that multiple of the starting window's, so a run of big simulated shocks cannot keep
+    feeding on itself (0: no cap).
     """
     starts, n = W0.shape
     W = np.repeat(W0, n_paths, axis=0)
@@ -236,10 +239,13 @@ def simulate_returns(model: Any, W0: np.ndarray, minute0: np.ndarray, steps: int
         eta[:, -1] = 0.0                       # keep the live price: paths start there
         W = W + np.diff(eta, axis=1)
     minute = np.repeat(np.asarray(minute0, dtype="float64"), n_paths)
+    ceiling = sig_cap * np.sqrt(np.mean(W ** 2, axis=1)) if sig_cap > 0 else None
     res = np.asarray(residuals, dtype="float64")
     out = np.zeros((len(W), steps + 1))
     for k in range(steps):
         X, sig = window_features(W, minute + k * step, step)
+        if ceiling is not None:
+            sig = np.minimum(sig, ceiling)
         mu = model.predict(X) if use_model else np.zeros(len(W))
         mu = np.nan_to_num(np.asarray(mu, dtype="float64"))
         if noise == "gaussian":
@@ -278,6 +284,7 @@ class PathModel:
     step: int = 1                               # bar size in minutes
     label: str = "1m"                           # e.g. "15m", "4h", "3d"
     use_model: bool = True                      # False: no skill, zero drift (noise only)
+    sig_cap: float = 0.0                        # volatility ceiling (x starting), 0 = none
 
     def predict(self, X: pd.DataFrame) -> np.ndarray:
         return self.forecaster.predict(X[feature_names(self.n, self.step)])
@@ -300,7 +307,8 @@ class PathModel:
                                  steps, n_paths, rng, residuals=self.residuals,
                                  noise=self.noise, noise_scale=self.noise_scale,
                                  window_noise_sd=self.window_noise.get(asset, 0.0),
-                                 use_model=self.use_model, step=self.step)[0]
+                                 use_model=self.use_model, step=self.step,
+                                 sig_cap=self.sig_cap)[0]
         return closes[-1] * np.exp(paths)
 
 
@@ -328,7 +336,10 @@ def load(settings: Settings, label: str = "1m") -> PathModel:
         raise FileNotFoundError(f"No {label} path model yet. Run `meridian models montecarlo`.")
     version = cur.read_text(encoding="utf-8").strip()
     with open(paths_dir(settings, label) / version / "model.pkl", "rb") as fh:
-        return pickle.load(fh)
+        model = pickle.load(fh)
+    cfg = settings.montecarlo.models.get(label)
+    model.sig_cap = cfg.sig_cap if cfg else 0.0     # a simulation setting: no retraining
+    return model
 
 
 def load_all(settings: Settings) -> dict[str, PathModel]:

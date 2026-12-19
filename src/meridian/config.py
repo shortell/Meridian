@@ -333,6 +333,7 @@ class StepModelConfig(_Model):
     noise: Literal["bootstrap", "gaussian"] = "bootstrap"   # step noise: model residuals
     noise_scale: float = Field(default=1.0, gt=0, le=3)
     window_noise: bool = False        # perturb the lookback window (Roll noise)
+    sig_cap: float = Field(default=0.0, ge=0)   # volatility ceiling, x starting; 0 = none
     train_every: str = "5min"         # decision-time spacing of training rows
     default_steps: int = Field(default=60, ge=1)    # how far a run reaches, in steps
 

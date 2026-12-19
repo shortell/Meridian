@@ -710,6 +710,51 @@ watched against reality, and the distribution of outcomes shown on the right.
       changed here.
     - **Speed:** 1,000 paths run in 0.03-0.26 s for every step.
 
+72. **[your go-ahead, 2026-12-18] A volatility ceiling for runaway paths; rule fixed
+    before the run** (`experiments/vol_ceiling.py`).
+    - **Fix under test:** cap the volatility that sizes each simulated step at a multiple
+      of the starting window's (`sig_cap`), so big shocks cannot keep feeding on
+      themselves. Options: no ceiling, 5x, 3x, 2x. Steps 5m to 3d, each with its
+      configured model refitted per walk-forward period; the 1-minute model (a 240-bar
+      window) is not tested.
+    - **Scoring:** 150 random starts per period and 200 paths of the default reach, with
+      the same starts and random draws for every option (paired). CRPS at a quarter of
+      the reach and the full reach; coverage of the central 50 / 80 / 95 / 99% ranges;
+      the runaway rate (paths whose window volatility ever exceeds 5x its start),
+      reported only.
+    - **Rule:** per step, the tightest ceiling that does no harm. It qualifies if at
+      both horizons its CRPS is not worse than no ceiling (paired t of the difference
+      below +2) and its 95% coverage falls by no more than 2 points. If none qualifies,
+      no ceiling.
+    - **Expectation:** CRPS barely changes, since a few extreme paths among 200 hardly
+      move it, so a ceiling probably qualifies at the short-window steps (15m, 30m, 4h).
+      The coverage check is the real constraint: the ranges are already a little narrow.
+
+73. **[default] Result: a ceiling at every step, 2x the starting volatility (3x at 4h)**
+    (`experiments/results/vol_ceiling_20261219T044720Z.json`; `sig_cap` under
+    `montecarlo.models` in settings.yaml; no retraining, the models read it at load).
+
+    ```
+    step  window  runaway rate: none -> chosen   CRPS t at full reach   95% cover   choice
+    5m    24      0.33% -> 0.05%                 -1.7                   90 -> 89    2x
+    15m   16      0.25% -> 0.05%                 +0.9                   84 -> 84    2x
+    30m   16      2.34% -> 0.44%                 -1.1                   91 -> 89    2x
+    1h    24      0.65% -> 0.10%                 -0.2                   89 -> 89    2x
+    4h    12      4.53% -> 2.67%                 -3.2 (better)          91 -> 90    3x
+    24h   20      0.22% -> 0.04%                 -0.4                   84 -> 84    2x
+    3d    29      0.00% -> 0.00%                 -1.9                   90 -> 90    2x
+    ```
+
+    - **As expected, CRPS barely moves**, and never gets worse (all t below +2). At 4h
+      every ceiling clearly improves the full-week CRPS (t about -3): there the runaway
+      paths were frequent enough (4.5% of paths) to cost accuracy.
+    - **4h takes 3x, not 2x:** at 2x its 95% coverage fell by 2.1 points (90.9% to
+      88.8%), just past the limit; at 3x it fell by 0.4 points.
+    - **Runaway paths fall 2-7 fold.** The rest are paths whose volatility genuinely
+      rises (5x the start is reachable gradually under a 2x per-step ceiling, because the
+      ceiling sizes each step, not the window).
+    - 3d had no runaways: its 29-bar window is long and its paths are noise only.
+
 ---
 
 ## Milestone 8 - Trading on forecasts (research backtest)

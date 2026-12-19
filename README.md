@@ -621,9 +621,10 @@ http://localhost:8765 directly. To run it without the dashboard, use `meridian p
     - Longer steps: 39-48 / 65-74 / 84-91%, so the ranges are somewhat too narrow.
     - Beyond the first few steps the paths have no directional edge over pure noise.
     - 3d has no forecast skill at all and runs on noise only.
-    - With short windows, a few paths per run can spiral (a known open issue).
+    - A volatility ceiling (2x the starting level; 3x at 4h) stops the few paths that
+      used to spiral when big simulated shocks fed on each other.
 
-    Read the panel as a range, not a call (review-log entries 68-71).
+    Read the panel as a range, not a call (review-log entries 68-73).
   - Train or refresh the path models with the command below (or add `--steps 1m 15m` for
     some), then restart the forecasts:
 

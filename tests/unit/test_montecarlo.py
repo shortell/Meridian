@@ -211,3 +211,20 @@ def test_path_model_simulates_with_its_step_and_skill_flag():
     a = model.simulate(bars, closes.index[-1], "A", 10, 50, seed=1)
     flat = np.diff(np.log(a), axis=1)
     assert a.shape == (50, 11) and abs(flat.mean()) < 3 * flat.std() / np.sqrt(flat.size)
+
+
+def test_volatility_ceiling_stops_shocks_feeding_on_themselves():
+    W0 = np.tile([0.001, -0.001], 5)[None, :]          # 10 bars, volatility 0.001
+    big = np.full(10, 5.0)                             # every shock is 5 sigma
+
+    def run(cap):
+        return mc.simulate_returns(Half(), W0, np.array([0]), 20, 2,
+                                   np.random.default_rng(3), residuals=big,
+                                   use_model=False, sig_cap=cap)[0, 0]
+    free, capped = np.diff(run(0.0)), np.diff(run(3.0))
+    assert free[-1] > 50 * free[0]                     # uncapped, the steps explode
+    assert np.abs(capped).max() <= 3 * 0.001 * 5 + 1e-12
+    assert capped[0] == pytest.approx(free[0])         # below the ceiling: unchanged
+    same = mc.simulate_returns(Half(), W0, np.array([0]), 20, 2, np.random.default_rng(3),
+                               residuals=big, use_model=False)[0, 0]
+    np.testing.assert_array_equal(same, run(0.0))      # 0 means no ceiling

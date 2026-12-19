@@ -184,6 +184,7 @@ montecarlo:                # recursive path models for the chart's Monte Carlo p
       model: lgbm
       noise: bootstrap
       noise_scale: 0.9
+      sig_cap: 2.0           # volatility ceiling x start (entry 73)
       train_every: 5min
       default_steps: 48      # 4 hours
     15m:                     # IC 0.069 (t 30); coverage 39/65/84%
@@ -191,6 +192,7 @@ montecarlo:                # recursive path models for the chart's Monte Carlo p
       model: lgbm
       noise: bootstrap
       noise_scale: 0.8
+      sig_cap: 2.0           # volatility ceiling x start (entry 73)
       train_every: 5min
       default_steps: 32      # 8 hours
     30m:                     # IC 0.083 (t 33); coverage 44/72/90%
@@ -198,6 +200,7 @@ montecarlo:                # recursive path models for the chart's Monte Carlo p
       model: lgbm
       noise: bootstrap
       noise_scale: 0.9
+      sig_cap: 2.0           # volatility ceiling x start (entry 73)
       train_every: 10min
       default_steps: 48      # 1 day
     1h:                      # IC 0.104 (t 21); coverage 47/73/89%
@@ -205,6 +208,7 @@ montecarlo:                # recursive path models for the chart's Monte Carlo p
       model: lgbm
       noise: bootstrap
       noise_scale: 0.9
+      sig_cap: 2.0           # volatility ceiling x start (entry 73)
       train_every: 15min
       default_steps: 48      # 2 days
     4h:                      # IC 0.100 (t 13); coverage 39/70/91%
@@ -212,6 +216,7 @@ montecarlo:                # recursive path models for the chart's Monte Carlo p
       model: lgbm
       noise: bootstrap
       noise_scale: 0.9
+      sig_cap: 3.0           # volatility ceiling x start (entry 73)
       train_every: 30min
       default_steps: 42      # 1 week
     24h:                     # IC 0.092 (t 7.4); coverage 48/72/84%
@@ -219,6 +224,7 @@ montecarlo:                # recursive path models for the chart's Monte Carlo p
       model: lgbm
       noise: bootstrap
       noise_scale: 0.9
+      sig_cap: 2.0           # volatility ceiling x start (entry 73)
       train_every: 1h
       default_steps: 30      # 1 month
     3d:                      # no skill (best IC 0.037, t 1.4): noise only; coverage 57/79/90%
@@ -227,6 +233,7 @@ montecarlo:                # recursive path models for the chart's Monte Carlo p
       use_model: false
       noise: gaussian
       noise_scale: 1.0
+      sig_cap: 2.0           # volatility ceiling x start (entry 73)
       train_every: 2h
       default_steps: 20      # 2 months
 

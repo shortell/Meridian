@@ -331,7 +331,8 @@ class LivePredictor:
                 "model": {"version": model.version, "lookback": model.n, "kind": model.kind,
                           "skill": bool(model.use_model), "noise": model.noise,
                           "noise_scale": model.noise_scale,
-                          "window_noise": bool(model.window_noise)}}
+                          "window_noise": bool(model.window_noise),
+                          "sig_cap": float(getattr(model, "sig_cap", 0.0))}}
 
     # ---------------------------------------------------------------- snapshot
     def snapshot(self, asset: str, minutes: int = 360) -> dict:
