@@ -1,0 +1,253 @@
+# Meridian settings.
+# Relative paths are resolved against the directory containing THIS file.
+# No API keys or accounts are required: all data comes from public endpoints.
+
+exchange:
+  # CCXT exchange id.
+  id: binance
+  quote_currency: USDT
+  # Binance's main API (api.binance.com) is geo-blocked in the US (HTTP 451).
+  # data-api.binance.vision is Binance's official public, market-data-only mirror.
+  url_overrides:
+    public: https://data-api.binance.vision/api/v3
+  # Passed straight to the CCXT exchange constructor.
+  ccxt_options:
+    fetchMarkets:
+      types: [spot]        # spot only: futures endpoints are geo-blocked and not needed
+  # null = CCXT's exchange-tuned, weight-aware throttle (recommended).
+  rate_limit_ms: null
+  timeout_ms: 20000
+  # Candles per request (Binance maximum is 1000).
+  page_limit: 1000
+
+retry:
+  max_attempts: 6
+  base_delay_seconds: 1.0
+  max_delay_seconds: 60.0
+
+ingestion:
+  assets: [BTC, ETH, SOL, BNB, XRP]
+  # Candle intervals to download. Each must evenly divide one day (1m, 5m, 15m, 1h, 4h, 1d, ...).
+  # Only 1m is stored; 15m/1h/4h/... are derived from it with meridian.ingestion.resample, so
+  # every interval comes from one source of truth.
+  timeframes: ["1m"]
+  # Earliest candle to download (UTC). null = earliest the exchange has.
+  # Fixed start (not rolling) so historical backtests stay reproducible.
+  # 2020-08-11 = SOL's Binance listing, so all five assets are present from the start.
+  start: 2020-08-11
+  # A candle is treated as complete only this many seconds after its close.
+  close_grace_seconds: 10
+  # Re-fetch this many already-stored candles on each update to detect exchange revisions.
+  overlap_candles: 1
+  # Rows buffered in memory before being written to Parquet during a download.
+  flush_rows: 20000
+
+live:
+  # How long a live cycle waits for another writer (e.g. a manual `meridian ingest`).
+  lock_timeout_seconds: 30
+
+features:
+  # Features are computed from bars derived from this stored timeframe.
+  base_timeframe: 1m
+  # One feature row per asset per decision interval (trading decisions are hourly).
+  decision_interval: 1h
+  # Final hold-out: research tooling refuses data at or after this instant.
+  holdout_start: 2025-01-01
+  # Forward-return targets (labels) built alongside features, stored separately.
+  target_horizons: ["1h", "4h", "24h"]
+  # Asset used for "relative to BTC" features.
+  benchmark_asset: BTC
+  market_index:
+    weighting: volume        # volume (S&P-style, liquidity-weighted) | equal
+    lookback_days: 90        # trailing USDT volume window used to set weights
+    min_lookback_days: 30    # an asset needs this much history to be included
+    rebalance_months: 3      # quarterly, like the S&P 500
+    max_weight: 0.35         # single-asset cap (redistributed pro rata)
+    base_level: 100
+
+costs:
+  fee_rate: 0.004            # 0.40% per trade (US-exchange level)
+  slippage_rate: 0.0005      # 0.05% per trade  -> 0.9% round trip
+
+portfolio:
+  initial_capital: 10000     # simulated USDT
+  max_weight: 0.30           # per asset
+  min_reserve: 0.10          # stablecoin (USDT) kept uninvested
+  limit_tolerance: 0.02      # drift allowed past a limit before a forced correction
+  rebalance_band: 0.02       # skip discretionary trades smaller than 2% of equity
+  max_turnover: 0.5          # discretionary traded value per decision, fraction of equity
+  min_trade_value: 10        # USDT; smaller orders are skipped
+  cost_gate_multiplier: 1.0  # models: buy only if expected return > 1.0 x round-trip cost
+  # Risk layers, chosen in experiments/risk_overlay.py (docs/review-log.md, M4b).
+  # They only ever reduce exposure; the strategy never sees or overrides them.
+  vol_target:                # scale the book so estimated volatility <= target
+    enabled: false           # off: lowered returns ~1:1 with risk; no risk-adjusted gain
+    target: 0.50             # annualized
+    vol_feature: vol_7d      # per-asset volatility estimate (std of 1h log returns)
+    corr_feature: corr_btc_7d  # one-factor correlation via each coin's BTC correlation
+    min_exposure: 0.0
+  drawdown_scaling:          # shrink exposure as drawdown deepens, regrow on recovery
+    enabled: true
+    start: 0.15              # full size up to a 15% drawdown...
+    end: 0.35                # ...falling linearly to `floor` at 35%
+    floor: 0.5
+    peak_window: 180d        # drawdown from the highest equity of the last 180 days
+  kill_switch:               # hard stop for a broken system: sell all, halt until reset
+    enabled: true
+    max_drawdown: 0.75       # from the all-time peak; beyond any research-period drawdown
+  circuit_breaker: false     # legacy: cash for breaker_cooldown at max_drawdown, then restart
+  max_drawdown: 0.15
+  breaker_cooldown: 7d
+
+strategies:
+  momentum:
+    score_feature: ret_7d    # any stored feature; higher = stronger momentum
+    top_k: 3                 # hold the k strongest assets, equally weighted
+    require_positive: true   # only assets with a positive score; otherwise cash
+    rerank_every: 7d         # re-rank weekly (Mondays 00:00 UTC); hold picks in between
+  volatility_adjusted:
+    vol_feature: vol_7d      # weights proportional to 1 / this feature
+  forecast:                  # forecast_gate / forecast_hold / forecast_tilt (Milestone 8)
+    mu_column: mu_24h        # 24h multi-horizon ensemble from `meridian models evaluate`
+    smooth_halflife_hours: 24  # hold, tilt: smooth the hourly forecast
+    hold_days: 7             # hold: cost compared with expected gain over a week's hold
+    exit_below: 0.0          # gate, hold: sell when the forecast falls below this
+    tilt_strength: 0.5       # tilt: weight = equal share x clip(1 + 0.5 x z, 0, 2)
+    rerank_every: 7d         # tilt_weekly: recompute the tilt Mondays 00:00 UTC, hold between
+
+execution:
+  # Orders decided at hour T fill at the 1m close at T + this many minutes (never at the
+  # price the decision was based on). 0 = the open of the 1m candle starting at T.
+  fill_delay_minutes: 1
+
+backtest:
+  start: null                # null = first feature row (2020-08-11); ends at the hold-out
+  period: YE                 # per-period (walk-forward) reporting: YE | QE | ME
+  record_decisions: true     # save every decision's audit record (decisions.jsonl.gz)
+  variants:                  # extra runs named <strategy>@<variant> (portfolio overrides)
+    no_overlay:              # the same strategy with every risk layer off
+      vol_target: {enabled: false}
+      drawdown_scaling: {enabled: false}
+      kill_switch: {enabled: false}
+  workers: 0                 # parallel processes; 0 = auto, 1 = sequential
+
+paper:
+  mode: paper                # the only allowed value: there is no real-money broker
+  portfolio: default         # state lives in data/paper/<portfolio>/
+  strategy: equal_weight     # equal_weight | momentum | volatility_adjusted
+  feature_lookback_days: 400 # trailing 1m history used for each hour's features
+  sync_data: true            # download new candles before each decision
+  extra_delay_seconds: 5     # wait after the fill candle closes (plus the 10 s grace)
+
+models:                    # forecast models (Milestone 7); families adopted in research Stage 6
+  # Return models: base features plus these research families, per horizon (only where
+  # experiments/stage6_confirm.py confirmed them; review-log entries 59 and 64).
+  return_families_by_horizon:
+    1h: [fragility]          # 15m: fragility lost 0.008 IC in the full evaluation; base only
+    4h: [fragility, memory]
+    24h: [fragility]         # 3d: fragility lost 0.021 IC there; base only
+  # Volatility models: one set for every horizon (t 16.7 / 10.4 / 4.4 at 15m / 1h / 4h,
+  # no harm at 24h and 3d). fragility stays out: it made volatility forecasts worse.
+  volatility_families: [leadlag, ranges, liquidity]
+  # Feature lookback limits per horizon (experiments/lookback_caps.py, review-log entry 66):
+  # the shortest window that cost no accuracy. Unlisted horizons use every feature.
+  max_lookback:              # return models
+    5m: 4h                   # 1h lost 0.0028 IC (t -7.0); 4h lost 0.0004 (t -1.2)
+    15m: 24h                 # 4h lost 0.0031 (t -4.8)
+    # Not capped although the lab accepted it: 30m at 24h and 3d at 3d lost 0.012 and
+    # 0.021 IC in the full evaluation (2026-12-19), so they keep every feature, as for
+    # fragility at 15m and 3d. 1h-24h need the full week-plus history.
+  volatility_max_lookback:   # volatility models: long history matters at every horizon
+    5m: 24h                  # R2 0.4916 -> 0.4916; 15m+ lost R2 even at 24h (t -6.8 or worse)
+
+montecarlo:                # recursive path models for the chart's Monte Carlo panel
+  # Display only; never trades. One model per step size: each forecasts its next bar from
+  # its last `lookback` bars and is fed its own simulated bars. Steps listed here appear in
+  # the chart's Step menu once trained (`meridian models montecarlo`).
+  default_paths: 100
+  max_paths: 1000
+  max_steps: 240
+  models:
+    1m:                      # experiments/path_model.py (review-log entries 68-69):
+      lookback: 240          # 240 minutes + LightGBM had the best 1-minute IC (0.083, t 24);
+      model: lgbm            # Gaussian noise at the model's error size had the lowest
+      noise: gaussian        # 60-minute CRPS (coverage 54/81/92% for 50/80/95%)
+      noise_scale: 1.0
+      window_noise: false    # perturbing the lookback window did not help (W100)
+      train_every: 5min
+      default_steps: 60      # 1 hour
+    # experiments/step_models.py (review-log entries 70-71): simplest lookback within
+    # 0.002 IC of the best, noise with the lowest CRPS at the full reach. No step's paths
+    # did worse than zero drift, so the runaway guard did not apply.
+    5m:                      # IC 0.049 (t 24); coverage 46/74/88%
+      lookback: 24
+      model: lgbm
+      noise: bootstrap
+      noise_scale: 0.9
+      sig_cap: 2.0           # volatility ceiling x start (entry 73)
+      train_every: 5min
+      default_steps: 48      # 4 hours
+    15m:                     # IC 0.069 (t 30); coverage 39/65/84%
+      lookback: 16
+      model: lgbm
+      noise: bootstrap
+      noise_scale: 0.8
+      sig_cap: 2.0           # volatility ceiling x start (entry 73)
+      train_every: 5min
+      default_steps: 32      # 8 hours
+    30m:                     # IC 0.083 (t 33); coverage 44/72/90%
+      lookback: 16
+      model: lgbm
+      noise: bootstrap
+      noise_scale: 0.9
+      sig_cap: 2.0           # volatility ceiling x start (entry 73)
+      train_every: 10min
+      default_steps: 48      # 1 day
+    1h:                      # IC 0.104 (t 21); coverage 47/73/89%
+      lookback: 24
+      model: lgbm
+      noise: bootstrap
+      noise_scale: 0.9
+      sig_cap: 2.0           # volatility ceiling x start (entry 73)
+      train_every: 15min
+      default_steps: 48      # 2 days
+    4h:                      # IC 0.100 (t 13); coverage 39/70/91%
+      lookback: 12
+      model: lgbm
+      noise: bootstrap
+      noise_scale: 0.9
+      sig_cap: 3.0           # volatility ceiling x start (entry 73)
+      train_every: 30min
+      default_steps: 42      # 1 week
+    24h:                     # IC 0.092 (t 7.4); coverage 48/72/84%
+      lookback: 20
+      model: lgbm
+      noise: bootstrap
+      noise_scale: 0.9
+      sig_cap: 2.0           # volatility ceiling x start (entry 73)
+      train_every: 1h
+      default_steps: 30      # 1 month
+    3d:                      # no skill (best IC 0.037, t 1.4): noise only; coverage 57/79/90%
+      lookback: 29
+      model: lgbm
+      use_model: false
+      noise: gaussian
+      noise_scale: 1.0
+      sig_cap: 2.0           # volatility ceiling x start (entry 73)
+      train_every: 2h
+      default_steps: 20      # 2 months
+
+research:                  # feature lab (meridian research); test fixed before results
+  horizons: [15m, 1h, 4h, 24h]   # families may add more (memory also tests 3d)
+  hurdle_t: 3.0              # Newey-West t of the daily IC gain (Harvey-Liu-Zhu hurdle)
+  min_better_folds: 4        # of 7 walk-forward folds
+  max_ic_loss: 0.002         # never accept a loss bigger than this on any horizon
+  seeds: 3                   # lab v2: average LightGBM seeds (refit noise faked t=4 in v1)
+  colsample: 1.0             # lab v2: no column sampling, so extra columns do not reshuffle
+                             # trees; a family must also beat every placebo draw's t
+
+paths:
+  data_root: ../data
+
+logging:
+  level: INFO
