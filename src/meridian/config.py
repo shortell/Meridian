@@ -300,6 +300,10 @@ class ModelsConfig(_Model):
     return_families: list[str] = Field(default_factory=list)
     return_families_by_horizon: dict[str, list[str]] = Field(default_factory=dict)
     volatility_families: list[str] = Field(default_factory=list)
+    # Longest history a horizon's features may read, per horizon (e.g. 5m: 1h); features
+    # with longer windows are left out of that horizon's model. Unset = no limit.
+    max_lookback: dict[str, str] = Field(default_factory=dict)
+    volatility_max_lookback: dict[str, str] = Field(default_factory=dict)
     # Live: trailing 1m history used to compute features each minute (7d window + margin).
     # Raised automatically to cover the longest adopted family's lookback.
     live_lookback: str = "8d"
@@ -317,6 +321,46 @@ class ModelsConfig(_Model):
     @classmethod
     def _parse_wf(cls, value: Any) -> Any:
         return to_utc_timestamp(value).to_pydatetime()
+
+
+class StepModelConfig(_Model):
+    """One recursive path model: bars of the step size named by its key in
+    ``montecarlo.models`` (e.g. ``15m``). Set from the step experiments."""
+
+    lookback: int = Field(ge=2, le=480)             # bars of returns the model sees
+    model: Literal["ridge", "lgbm"] = "ridge"
+    use_model: bool = True            # False: no forecast skill, paths are noise only
+    noise: Literal["bootstrap", "gaussian"] = "bootstrap"   # step noise: model residuals
+    noise_scale: float = Field(default=1.0, gt=0, le=3)
+    window_noise: bool = False        # perturb the lookback window (Roll noise)
+    train_every: str = "5min"         # decision-time spacing of training rows
+    default_steps: int = Field(default=60, ge=1)    # how far a run reaches, in steps
+
+
+class MonteCarloConfig(_Model):
+    """Recursive path models and the chart's Monte Carlo panel (display only; review-log
+    entries 68-70). One model per step size; the chart's Step menu lists those trained."""
+
+    models: dict[str, StepModelConfig] = Field(default_factory=dict)
+    default_paths: int = Field(default=100, ge=1)
+    max_paths: int = Field(default=1000, ge=1)
+    max_steps: int = Field(default=240, ge=1)
+
+    @field_validator("models")
+    @classmethod
+    def _steps_are_durations(cls, v: dict[str, StepModelConfig]) -> dict[str, StepModelConfig]:
+        import pandas as pd
+
+        minute = pd.Timedelta(minutes=1)
+        for label, cfg in v.items():
+            step = parse_duration(label) / minute
+            every = pd.Timedelta(cfg.train_every) / minute
+            if step < 1 or step != int(step):
+                raise ValueError(f"montecarlo.models.{label}: the step must be whole minutes")
+            if every < 1 or every != int(every) or (every < step and step % int(every)):
+                raise ValueError(f"montecarlo.models.{label}: train_every must be whole "
+                                 "minutes that divide the step")
+        return v
 
 
 class PaperConfig(_Model):
@@ -439,6 +483,7 @@ class Settings(_Model):
     paper: PaperConfig = Field(default_factory=PaperConfig)
     models: ModelsConfig = Field(default_factory=ModelsConfig)
     research: ResearchConfig = Field(default_factory=ResearchConfig)
+    montecarlo: MonteCarloConfig = Field(default_factory=MonteCarloConfig)
     paths: PathsConfig
     logging: LoggingConfig = Field(default_factory=LoggingConfig)
 

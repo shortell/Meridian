@@ -30,6 +30,7 @@ import pandas as pd
 
 from meridian.config import Settings
 from meridian.features.build import git_commit
+from meridian.features.families import FAMILIES
 from meridian.features.minute import FEATURE_NAMES, MinutePanel, minutes_of
 from meridian.models.dataset import dataset_dir, load_dataset
 from meridian.models.featuresets import (
@@ -131,6 +132,9 @@ def evaluate(settings: Settings, horizons: list[str] | None = None,
         "config": json.loads(settings.models.model_dump_json()),
         "families": {h: {"returns": return_families(settings, h),
                          "volatility": volatility_families(settings, h)} for h in horizons},
+        # Exact per-horizon inputs (after any lookback cap); train_final reuses them.
+        "features": {h: {"returns": return_features(settings, h),
+                         "volatility": volatility_features(settings, h)} for h in horizons},
         "results": results,
         "selection": selection,
     }
@@ -271,8 +275,8 @@ def train_final(settings: Settings, evaluation: Path | None = None,
                 panel: Callable[[], MinutePanel] | None = None) -> Path:
     """Fit the selected models on all research data and save a new live bundle.
 
-    Uses the feature families the evaluation used (not the current config), so the
-    bundle is exactly what was evaluated, and sets each horizon's conformal band width
+    Uses the features the evaluation used (not the current config), so the bundle is
+    exactly what was evaluated, and sets each horizon's conformal band width
     from that evaluation's out-of-sample predictions."""
     evaluation = evaluation or latest_evaluation(settings)
     ev = json.loads((evaluation / "evaluation.json").read_text(encoding="utf-8"))
@@ -281,14 +285,25 @@ def train_final(settings: Settings, evaluation: Path | None = None,
     fams = ev.get("families", {})
     ret_fams = {h: fams.get(h, {}).get("returns", []) for h in horizons}
     vol_fams = {h: fams.get(h, {}).get("volatility", []) for h in horizons}
+    # Evaluations from before lookback caps record families only: every feature of them.
+    exact = ev.get("features", {})
+    ret_feats = {h: exact.get(h, {}).get("returns", FEATURE_NAMES + family_names(ret_fams[h]))
+                 for h in horizons}
+    vol_feats = {h: exact.get(h, {}).get("volatility",
+                                         FEATURE_NAMES + family_names(vol_fams[h]))
+                 for h in horizons}
+    # A family a lookback cap removed entirely is not needed (live need not compute it).
+    ret_fams = {h: [f for f in ret_fams[h] if set(FAMILIES[f].names) & set(ret_feats[h])]
+                for h in horizons}
+    vol_fams = {h: [f for f in vol_fams[h] if set(FAMILIES[f].names) & set(vol_feats[h])]
+                for h in horizons}
     used = list(dict.fromkeys(f for h in horizons for f in ret_fams[h] + vol_fams[h]))
     df = attach_families(load_dataset(settings, horizons), settings, used, panel)
     models: dict[str, HorizonModel] = {}
     for h in horizons:
         gap = pd.Timedelta(minutes=minutes_of(h))
         rows = horizon_rows(df, h, settings)
-        feats = FEATURE_NAMES + family_names(ret_fams[h])
-        vfeats = FEATURE_NAMES + family_names(vol_fams[h])
+        feats, vfeats = ret_feats[h], vol_feats[h]
         X, z = rows[feats], rows[f"fwd_ret_{h}_voladj"]
         kind = selection[h]["model"]
         fitted = []
@@ -322,6 +337,8 @@ def train_final(settings: Settings, evaluation: Path | None = None,
         "features": FEATURE_NAMES,
         "families": used,
         "horizon_features": {h: {"returns": ret_fams[h], "volatility": vol_fams[h],
+                                 "n_return_features": len(ret_feats[h]),
+                                 "n_volatility_features": len(vol_feats[h]),
                                  "band_scale": round(models[h].band_scale, 4)}
                              for h in horizons},
         "trained_through": str(pd.Timestamp(settings.features.holdout_start)),

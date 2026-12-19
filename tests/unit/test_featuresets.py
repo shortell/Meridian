@@ -1,6 +1,7 @@
 """Adopted research families in the models (research Stage 6): feature lists, training,
 bundles, conformal band width and live computation."""
 
+import json
 import pickle
 
 import numpy as np
@@ -34,6 +35,32 @@ def test_feature_lists_follow_config(tmp_path):
     assert fs.all_families(s, ["1h"]) == ["fragility", "memory", "leadlag", "ranges"]
     with pytest.raises(KeyError):
         fs.return_families(model_settings(tmp_path, return_families=["nope"]), "1h")
+
+
+def test_feature_lookback_is_the_longest_window():
+    lb = fs.feature_lookback
+    assert lb("ret_5m") == pd.Timedelta(minutes=5)
+    assert lb("ret_1m") == pd.Timedelta(minutes=1)          # minutes, not months
+    assert lb("rel_volume_15m_24h") == pd.Timedelta(hours=24)
+    assert lb("range_1h") == pd.Timedelta(hours=24)         # divided by 24h volatility
+    assert lb("tod_sin") == pd.Timedelta(0)
+    assert lb(FAMILIES["memory"].names[0]) == pd.Timedelta(days=90)
+    with pytest.raises(KeyError):
+        lb("no_such_feature")
+    assert all(lb(f) <= pd.Timedelta(days=7) for f in FEATURE_NAMES)
+
+
+def test_lookback_caps_apply_per_horizon(tmp_path):
+    s = model_settings(tmp_path, return_families_by_horizon={"4h": ["memory"]},
+                       max_lookback={"5m": "1h", "4h": "7d"},
+                       volatility_max_lookback={"5m": "4h"})
+    short = fs.return_features(s, "5m")
+    assert short and all(fs.feature_lookback(f) <= pd.Timedelta(hours=1) for f in short)
+    assert "ret_1h" in short and "ret_4h" not in short and "tod_sin" in short
+    assert "ret_4h" in fs.volatility_features(s, "5m")
+    assert not set(FAMILIES["memory"].names) & set(fs.return_features(s, "4h"))
+    assert fs.return_features(s, "1h") == FEATURE_NAMES                  # no cap set
+    assert fs.cap_lookback(["ret_7d", "ret_1h"], None) == ["ret_7d", "ret_1h"]
 
 
 def test_live_lookback_covers_the_longest_family(tmp_path):
@@ -111,6 +138,28 @@ def test_train_final_uses_the_evaluations_families(tmp_path, monkeypatch):
     assert 0.3 < m.band_scale < 3
     X = df[bundle.features].head(3).astype("float64")
     assert np.isfinite(m.predict_z(X)).all() and np.isfinite(m.predict_log_vol(X)).all()
+
+
+def test_train_final_uses_the_evaluations_exact_features(tmp_path, monkeypatch):
+    s = model_settings(tmp_path)                    # config sets no cap
+    df = synthetic_dataset(signal=0.3)
+    import meridian.models.run as run
+    monkeypatch.setattr(run, "load_dataset", lambda settings, horizons=None: df)
+    monkeypatch.setattr(run, "attach_families", lambda frame, *a, **k: frame)
+    capped = fs.cap_lookback(FEATURE_NAMES, "1h")
+    evaluation = tmp_path / "models" / "evaluations" / "y"
+    evaluation.mkdir(parents=True)
+    (evaluation / "evaluation.json").write_text(json.dumps({
+        "selection": {"1h": {"model": "ridge", "skill": True}},
+        "families": {"1h": {"returns": ["memory"], "volatility": []}},   # capped away
+        "features": {"1h": {"returns": capped, "volatility": FEATURE_NAMES}}}))
+    train_final(s, evaluation)
+    bundle = load_bundle(s)
+    m = bundle.models["1h"]
+    assert m.features == capped and m.vol_features == FEATURE_NAMES
+    assert bundle.manifest["families"] == []        # live need not compute memory
+    X = df[FEATURE_NAMES].head(3).astype("float64")
+    assert np.isfinite(m.predict_z(X)).all()
 
 
 def test_live_predictor_feeds_family_features_and_scales_the_band(tmp_path):

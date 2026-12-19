@@ -107,3 +107,56 @@ def test_family_must_beat_every_placebo_draw():
     assert verdict(rows, s)["passes"]                           # without the null: passes
     rows["1h"]["returns"]["t"] = 3.7
     assert verdict(rows, s, null)["passes"]
+
+
+# ------------------------------------------------ augmentation and targets (entry 67)
+def test_noise_augment_perturbs_features_only():
+    rng = np.random.default_rng(0)
+    n = 4000
+    train = pd.DataFrame({"time": pd.date_range("2024-01-01", periods=n, freq="5min",
+                                                tz="UTC"),
+                          "a": rng.normal(0, 3.0, n), "tod_sin": rng.uniform(-1, 1, n),
+                          "y": rng.normal(size=n)})
+    out = lab.NoiseAugment(0.1)(train, ["a", "tod_sin"], fold=0)
+    assert len(out) == 2 * n
+    pd.testing.assert_frame_equal(out.head(n), train)                 # originals kept
+    copy = out.tail(n).reset_index(drop=True)
+    assert (copy["time"] == train["time"]).all() and (copy["y"] == train["y"]).all()
+    assert (copy["tod_sin"] == train["tod_sin"]).all()                # calendar untouched
+    assert (copy["a"] - train["a"]).std() == pytest.approx(0.3, rel=0.05)   # 0.1 x sd 3
+    again = lab.NoiseAugment(0.1)(train, ["a", "tod_sin"], fold=0)
+    pd.testing.assert_frame_equal(out, again)                         # reproducible
+
+
+def test_relative_target_sums_to_zero_across_coins():
+    df = synthetic_dataset(days=5, signal=0.0)
+    z = lab.relative_target(df, "1h")
+    scaled = z * df["vol_24h"]
+    assert scaled.groupby(df["time"]).sum().abs().max() < 1e-9
+
+
+def test_augment_sees_training_rows_only(lab_setup):
+    df = lab.load_dataset(lab_setup, ["1h"])
+    seen = []
+
+    def spy(train, feats, fold):
+        seen.append((fold, train["time"].max()))
+        return train
+    feats = [c for c in df.columns if not c.startswith("fwd_") and c not in lab.KEYS]
+    w = lab.walk(df, "1h", lab_setup, feats, "ret", augment=spy)
+    starts = w.predictions.groupby("fold")["time"].min()
+    for fold, last in seen:
+        assert last + pd.Timedelta("1h") <= starts[fold]
+
+
+def test_relative_target_finds_cross_coin_signal(lab_setup):
+    df = lab.load_dataset(lab_setup, ["1h"])
+    rng = np.random.default_rng(3)
+    rel = lab.relative_target(df, "1h")
+    df["xs_hint"] = 0.5 * rel.fillna(0) + rng.normal(size=len(df))
+    feats = ["xs_hint"]
+    plain = lab.walk(df, "1h", lab_setup, feats, "ret").predictions
+    relw = lab.walk(df, "1h", lab_setup, feats, "ret", target_kind="relative").predictions
+    assert lab.daily_xs_ic(relw).mean() > 0.1
+    r = lab.compare_returns(plain, relw, "1h")
+    assert {"xs_gain", "xs_t", "xs_folds_better"} <= set(r)

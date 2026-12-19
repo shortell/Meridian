@@ -47,6 +47,21 @@
   .badge.skill { color: var(--text); border-color: #00b894; }
   .badge.none { color: var(--muted); border-color: var(--rule); }
   .note { color: var(--muted); font-size: 12.5px; margin-top: 8px; }
+  .controls { display: flex; flex-wrap: wrap; gap: 6px 14px; align-items: center;
+              font-size: 13px; margin: 0 0 6px; }
+  .controls input[type=number] { width: 76px; font: inherit; padding: 2px 5px;
+              background: var(--bg); color: var(--text); border: 1px solid var(--rule);
+              border-radius: 6px; }
+  button { font: inherit; padding: 3px 10px; background: var(--bg); color: var(--text);
+           border: 1px solid var(--rule); border-radius: 6px; cursor: pointer; }
+  button:hover { border-color: var(--muted); }
+  .mcwrap { display: flex; gap: 0; align-items: flex-start; }
+  .mcplot { position: relative; flex: 1; min-width: 0; }
+  .mcplot .chart { height: 400px; }
+  .overlay { position: absolute; left: 1px; top: 1px; pointer-events: none; z-index: 3; }
+  #mchist { width: 150px; height: 400px; flex: none; margin-top: 1px; }
+  .mcstats { font-size: 13px; margin: 6px 0 0; font-variant-numeric: tabular-nums; }
+  .mcstats b { font-weight: 600; }
 </style>
 </head>
 <body>
@@ -58,16 +73,38 @@
 </header>
 
 <h2>Next hour: 5, 15, 30 and 60 minutes</h2>
-<p class="sub">1-minute candles. The solid grey path is the latest forecast, starting at the
-  live price and labelled with each horizon's expected change; the dashed lines are its
-  uncertainty band (&plusmn;1 standard deviation). Each coloured line is where that
-  horizon's forecasts said the price would be, plotted at the time they were for, so you can
-  compare it with what happened.</p>
+<p class="sub">1-minute candles. The solid grey path is the latest forecast: it starts at the
+  live price and is labelled with each horizon's expected change. The dashed lines are its
+  uncertainty band (&plusmn;1 standard deviation). Only the newest forecast is drawn, from the
+  latest candle forward; it is replaced as each new one arrives.</p>
 <div id="short" class="chart"></div>
 <div id="legend-short" class="legend"></div>
 
+<h2>Monte Carlo: simulated paths, played out live</h2>
+<p class="sub" id="mc-sub">Each path is one possible future, built one step at a time. The
+  step's model forecasts the next bar from its recent bars, adds a random shock the size of
+  its own past errors, then feeds that simulated bar back in and repeats. Each step size has
+  its own model, so 15-minute steps reach further than 1-minute steps, and 3-day steps
+  furthest. Real candles at the step's bar size arrive on top as time passes. The histogram
+  on the right is where the paths end.</p>
+<div class="controls" id="mc-controls">
+  <label>Step <select id="mc-step"></select></label>
+  <label>Paths <input type="number" id="mc-paths" min="1" step="10"></label>
+  <label>Steps ahead <input type="number" id="mc-steps" min="1" step="1"></label>
+  <span class="status" id="mc-reach"></span>
+  <button id="mc-run" type="button">New run</button>
+  <label><input type="checkbox" id="mc-auto" checked> new run when this one ends</label>
+  <span class="status" id="mc-status"></span>
+</div>
+<div class="mcwrap">
+  <div class="mcplot"><div id="mc" class="chart"></div><canvas id="mc-overlay" class="overlay"></canvas></div>
+  <canvas id="mchist" aria-label="Distribution of simulated prices at the end of the run"></canvas>
+</div>
+<div class="legend" id="legend-mc"></div>
+<p class="mcstats" id="mc-stats"></p>
+
 <h2>Next days: 4 hours, 24 hours and 3 days</h2>
-<p class="sub">1-hour candles; forecast trails use the forecast made at the top of each hour.</p>
+<p class="sub">1-hour candles, with the latest forecast drawn from the current candle forward.</p>
 <div id="long" class="chart"></div>
 <div id="legend-long" class="legend"></div>
 
@@ -105,6 +142,16 @@ const fmtPct = x => (x >= 0 ? "+" : "") + (100 * x).toFixed(Math.abs(x) < 0.01 ?
 const localTime = t => new Date(t * 1000).toLocaleString(undefined,
   {month: "short", day: "numeric", hour: "2-digit", minute: "2-digit"});
 
+// Axis ticks in local time, like every other time on the page (the library defaults to UTC).
+// Tick types: 0 year, 1 month, 2 day, 3 time, 4 time with seconds.
+function localTick(t, type) {
+  const d = new Date(t * 1000);
+  if (type === 0) return String(d.getFullYear());
+  if (type === 1) return d.toLocaleString(undefined, {month: "short"});
+  if (type === 2) return String(d.getDate());
+  return d.toLocaleTimeString(undefined, {hour: "2-digit", minute: "2-digit"});
+}
+
 function makeChart(el) {
   return LWC.createChart(el, {
     autoSize: true,
@@ -113,13 +160,13 @@ function makeChart(el) {
     grid: {vertLines: {color: css("--grid")}, horzLines: {color: css("--grid")}},
     rightPriceScale: {borderColor: css("--rule")},
     timeScale: {borderColor: css("--rule"), timeVisible: true, secondsVisible: false,
-                rightOffset: 2},
+                rightOffset: 2, tickMarkFormatter: localTick},
     crosshair: {mode: LWC.CrosshairMode.Normal},
     localization: {timeFormatter: localTime, priceFormatter: fmtPrice},
   });
 }
 
-// One panel = candles + forecast cone + a trail per horizon + a future spacer.
+// One panel = candles + the latest forecast (path and band) + a future spacer.
 class Panel {
   constructor(el, legendEl, horizons, step) {
     this.horizons = horizons; this.step = step;
@@ -131,20 +178,12 @@ class Panel {
       color, lineWidth: 2, priceLineVisible: false, lastValueVisible: false,
       crosshairMarkerVisible: false, ...extra});
     this.spacer = line("rgba(0,0,0,0)", {visible: true, lineWidth: 1});
-    this.trails = {};
-    for (const h of horizons) this.trails[h] = line(HCOLOR[h], {lineWidth: 1.5});
     this.upper = line(css("--band"), {lineWidth: 1, lineStyle: LWC.LineStyle.Dashed});
     this.lower = line(css("--band"), {lineWidth: 1, lineStyle: LWC.LineStyle.Dashed});
     this.path = line(css("--path"), {lineWidth: 2});
     this.pathMarkers = LWC.createSeriesMarkers(this.path, []);
-    this.lastTrail = {}; this.lastBar = null; this.spacerEnd = 0; this.cone = null;
+    this.lastBar = null; this.spacerEnd = 0; this.cone = null;
     legendEl.innerHTML = "";
-    for (const h of horizons) {
-      const lab = document.createElement("label");
-      lab.innerHTML = `<input type="checkbox" checked> <span class="swatch" style="border-color:${HCOLOR[h]}"></span>${h} forecasts`;
-      lab.querySelector("input").onchange = e => this.trails[h].applyOptions({visible: e.target.checked});
-      legendEl.appendChild(lab);
-    }
     const lab = document.createElement("span");
     lab.innerHTML = `<span class="swatch" style="border-color:${css("--path")}"></span>latest forecast &nbsp;<span class="swatch dash" style="border-color:${css("--band")}"></span>range`;
     legendEl.appendChild(lab);
@@ -175,21 +214,9 @@ class Panel {
     for (; t <= until; t += this.step) this.spacer.update({time: t});
     this.spacerEnd = Math.max(this.spacerEnd, until);
   }
-  // A forecast record: extend trails (where it applies) and redraw the cone.
-  addForecast(r, latest) {
-    const minuteOk = this.step === MIN || r.time % HOUR === 0;
-    for (const f of r.horizons) {
-      if (!this.horizons.includes(f.h) || !minuteOk) continue;
-      const t = this.slot(r.time + f.minutes * MIN);
-      if (this.lastTrail[f.h] !== undefined && t <= this.lastTrail[f.h]) continue;
-      this.trails[f.h].update({time: t, value: r.price * Math.exp(f.ret)});
-      this.lastTrail[f.h] = t;
-    }
-    if (latest) this.drawCone(r);
-  }
   // The latest forecast as a path from the live price (the forming candle's close). The
   // models forecast returns from the last closed minute; applying them to the live price
-  // only shifts the path by the seconds since then. Trails keep the forecast's own price.
+  // only shifts the path by the seconds since then. Older forecasts are not drawn.
   drawCone(r) {
     this.cone = r;
     const live = this.lastBar && this.lastBar.t >= this.slot(r.time) ? this.lastBar : null;
@@ -215,6 +242,284 @@ class Panel {
     this.path.setData(pts); this.upper.setData(up); this.lower.setData(lo);
     this.pathMarkers.setMarkers(marks);
   }
+}
+
+// ------------------------------------------------------------------ Monte Carlo panel
+// 1m candles plus simulated paths. The paths are drawn on a canvas over the chart (hundreds of
+// line series would be slow); the 2.5-97.5% band and the median are real series, so the
+// price axis scales to fit the paths. The histogram canvas to the right shares the price axis.
+const quantile = (sorted, q) => {
+  const i = (sorted.length - 1) * q, lo = Math.floor(i), hi = Math.ceil(i);
+  return sorted[lo] + (sorted[hi] - sorted[lo]) * (i - lo);
+};
+const fmtSpan = sec => sec < HOUR ? `${Math.round(sec / MIN)} min`
+  : sec < 2 * 86400 ? `${+(sec / HOUR).toFixed(1)} h` : `${+(sec / 86400).toFixed(1)} days`;
+const ordinal = n => {
+  const s = ["th", "st", "nd", "rd"], v = n % 100;
+  return n + (s[(v - 20) % 10] || s[v] || s[0]);
+};
+
+class MCPanel {
+  constructor(el, overlay, hist, legendEl) {
+    this.el = el; this.overlay = overlay; this.hist = hist;
+    this.chart = makeChart(el);
+    this.candles = this.chart.addSeries(LWC.CandlestickSeries, {
+      upColor: css("--up"), downColor: css("--down"), wickUpColor: css("--up"),
+      wickDownColor: css("--down"), borderVisible: false});
+    const line = (color, extra = {}) => this.chart.addSeries(LWC.LineSeries, {
+      color, lineWidth: 1, priceLineVisible: false, lastValueVisible: false,
+      crosshairMarkerVisible: false, ...extra});
+    this.spacer = line("rgba(0,0,0,0)");
+    this.upper = line(css("--band"), {lineStyle: LWC.LineStyle.Dashed});
+    this.lower = line(css("--band"), {lineStyle: LWC.LineStyle.Dashed});
+    this.median = line(css("--text"), {lineWidth: 2});
+    this.lastBar = null; this.run = null; this.sig = ""; this.reveal = 1;
+    legendEl.innerHTML = `<span><span class="swatch" style="border-color:${css("--up")};opacity:.6"></span>paths ending higher</span>
+      <span><span class="swatch" style="border-color:${css("--down")};opacity:.6"></span>paths ending lower</span>
+      <span><span class="swatch" style="border-color:${css("--text")}"></span>median</span>
+      <span><span class="swatch dash" style="border-color:${css("--band")}"></span>95% of paths</span>`;
+    this.frame = this.frame.bind(this);
+    requestAnimationFrame(this.frame);
+  }
+  setCandles(bars) {
+    this.candles.setData(bars.map(b => ({time: b.t, open: b.o, high: b.h, low: b.l, close: b.c})));
+    this.lastBar = bars.length ? {...bars[bars.length - 1]} : null;
+  }
+  // A real 1m candle (forming or closed), merged into the run's bar of `S` seconds. Bars
+  // are aligned to the run: bar k covers the minutes opening in [t0 + kS, t0 + (k+1)S).
+  addMinute(c) {
+    const r = this.run;
+    if (!r || c.t < r.t0) return;
+    const t = r.t0 + Math.floor((c.t - r.t0) / r.S) * r.S;
+    let bar = this.lastBar;
+    if (bar && bar.t === t) {
+      if (r.S === MIN) Object.assign(bar, {o: c.o, h: c.h, l: c.l, c: c.c});
+      else { bar.h = Math.max(bar.h, c.h); bar.l = Math.min(bar.l, c.l); bar.c = c.c; }
+    } else if (!bar || t > bar.t) {
+      bar = this.lastBar = {t, o: c.o, h: c.h, l: c.l, c: c.c};
+    } else return;                                  // older than what is shown
+    this.candles.update({time: bar.t, open: bar.o, high: bar.h, low: bar.l, close: bar.c});
+    this.sig = "";                                  // redraw (stats move with the price)
+  }
+  // A new run from the server: paths[i][k] = simulated close of bar k after t0 (k = 0 is
+  // bar t0's real close); r.candles are the real bars on the same alignment.
+  setRun(r) {
+    const n = r.paths.length, m = r.steps, S = r.step_seconds;
+    const cols = [];
+    for (let k = 0; k <= m; k++) cols.push(r.paths.map(p => p[k]).sort((a, b) => a - b));
+    const at = (q) => cols.map((c, k) => ({time: r.t0 + k * S, value: quantile(c, q)}));
+    this.run = {...r, n, m, S, cols, end: r.t0 + m * S, finished: null};
+    this.setCandles(r.candles);
+    const pad = [];
+    for (let t = r.t0 + S; t <= r.t0 + (m + Math.max(5, Math.round(m / 12))) * S; t += S)
+      pad.push({time: t});
+    this.spacer.setData(pad);
+    this.upper.setData(at(0.975)); this.lower.setData(at(0.025)); this.median.setData(at(0.5));
+    const ts = this.chart.timeScale(), i0 = ts.timeToIndex(r.t0, true);
+    ts.setVisibleLogicalRange({from: i0 - Math.max(30, Math.round(m / 2)), to: i0 + m + 4});
+    this.reveal = 0; this.revealStart = performance.now(); this.sig = "";
+  }
+  // Where the paths and histogram go, from the chart's own scales. The price scale is linear,
+  // so two reference prices give the whole mapping.
+  geometry() {
+    const r = this.run, ts = this.chart.timeScale();
+    const i0 = ts.timeToIndex(r.t0, true);
+    const x0 = ts.logicalToCoordinate(i0), x1 = ts.logicalToCoordinate(i0 + 1);
+    const pa = r.price, pb = r.price * 1.01;
+    const ya = this.candles.priceToCoordinate(pa), yb = this.candles.priceToCoordinate(pb);
+    const size = this.chart.paneSize();
+    if ([x0, x1, ya, yb].some(v => v == null) || !size.width) return null;
+    const a = (yb - ya) / (pb - pa);
+    return {x0, dx: x1 - x0, y: p => ya + a * (p - pa), yInv: y => pa + (y - ya) / a,
+            w: size.width, h: size.height};
+  }
+  destroy() { this.dead = true; this.chart.remove(); }
+  frame(now) {
+    if (this.dead) return;
+    requestAnimationFrame(this.frame);
+    if (!this.run) return;
+    if (this.reveal < 1) this.reveal = Math.min(1, (now - this.revealStart) / 1200);
+    const g = this.geometry();
+    if (!g) return;
+    const sig = [g.x0, g.dx, g.y(this.run.price), g.y(this.run.price * 1.01), g.w, g.h,
+                 this.reveal].map(v => v.toFixed(2)).join();
+    if (sig === this.sig) return;
+    this.sig = sig;
+    this.drawPaths(g); this.drawHist(g); this.renderStats();
+  }
+  fitCanvas(cv, w, h) {
+    const dpr = window.devicePixelRatio || 1;
+    if (cv.width !== Math.round(w * dpr) || cv.height !== Math.round(h * dpr)) {
+      cv.width = Math.round(w * dpr); cv.height = Math.round(h * dpr);
+      cv.style.width = w + "px"; cv.style.height = h + "px";
+    }
+    const ctx = cv.getContext("2d");
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0); ctx.clearRect(0, 0, w, h);
+    return ctx;
+  }
+  drawPaths(g) {
+    const r = this.run, ctx = this.fitCanvas(this.overlay, g.w, g.h);
+    const steps = Math.max(1, Math.round(r.m * this.reveal));
+    const alpha = Math.min(0.35, 3 / Math.sqrt(r.n));
+    ctx.save(); ctx.beginPath(); ctx.rect(0, 0, g.w, g.h); ctx.clip();
+    ctx.lineWidth = 1; ctx.lineJoin = "round";
+    for (const [color, up] of [[css("--up"), true], [css("--down"), false]]) {
+      ctx.strokeStyle = color; ctx.globalAlpha = alpha; ctx.beginPath();
+      for (const p of r.paths) {
+        if ((p[r.m] >= r.price) !== up) continue;
+        ctx.moveTo(g.x0, g.y(p[0]));
+        for (let k = 1; k <= steps; k++) ctx.lineTo(g.x0 + k * g.dx, g.y(p[k]));
+      }
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+  // Terminal prices binned on the chart's own price axis, bars growing to the right.
+  drawHist(g) {
+    const r = this.run, w = this.hist.clientWidth || 150, h = this.hist.clientHeight || g.h;
+    const ctx = this.fitCanvas(this.hist, w, h);
+    if (this.reveal < 1) return;
+    // Bins span the middle 99% of end prices; the rare extremes count in the edge bins, so
+    // a few runaway paths don't squash the rest into one or two bars.
+    const end = r.cols[r.m], lo = quantile(end, 0.005), hi = quantile(end, 0.995);
+    const bins = Math.max(10, Math.min(50, Math.round(Math.sqrt(r.n) * 1.5)));
+    const width = (hi - lo) / bins || r.price * 1e-4, counts = new Array(bins).fill(0);
+    for (const v of end)
+      counts[Math.max(0, Math.min(bins - 1, Math.floor((v - lo) / width)))]++;
+    const top = Math.max(...counts), maxW = w - 54;
+    ctx.beginPath(); ctx.rect(0, 0, w, g.h); ctx.clip();
+    ctx.font = "11px system-ui, sans-serif"; ctx.textBaseline = "middle";
+    for (let b = 0; b < bins; b++) {
+      if (!counts[b]) continue;
+      const pLo = lo + b * width, pHi = pLo + width;
+      const y1 = g.y(pHi), y2 = g.y(pLo), bh = Math.max(1, y2 - y1 - 1);
+      ctx.fillStyle = (pLo + pHi) / 2 >= r.price ? css("--up") : css("--down");
+      ctx.globalAlpha = 0.55;
+      ctx.fillRect(2, y1, Math.max(1, (counts[b] / top) * maxW), bh);
+    }
+    ctx.globalAlpha = 1;
+    const mark = (p, color, label, dash) => {
+      const y = g.y(p);
+      if (y < 0 || y > g.h) return;
+      ctx.strokeStyle = color; ctx.lineWidth = dash ? 1 : 2; ctx.setLineDash(dash ? [3, 3] : []);
+      ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(maxW + 4, y); ctx.stroke();
+      ctx.setLineDash([]); ctx.fillStyle = css("--muted"); ctx.fillText(label, maxW + 8, y);
+    };
+    mark(quantile(end, 0.95), css("--band"), "95th", true);
+    mark(quantile(end, 0.05), css("--band"), "5th", true);
+    mark(quantile(end, 0.5), css("--text"), "median", false);
+    if (this.lastBar && this.lastBar.t > r.t0) mark(this.lastBar.c, "#00b894", "now", false);
+  }
+  renderStats() {
+    const r = this.run, el = document.getElementById("mc-stats");
+    if (!r) { el.textContent = ""; return; }
+    const end = r.cols[r.m], pct = p => fmtPct(p / r.price - 1);
+    const up = end.filter(v => v > r.price).length / r.n;
+    let text = `After <b>${r.m} steps of ${r.step}</b> (${fmtSpan(r.m * r.S)}, ${localTime(r.end + r.S)}): median <b>${fmtPrice(quantile(end, 0.5))}</b> (${pct(quantile(end, 0.5))}),
+      90% of paths between ${fmtPrice(quantile(end, 0.05))} and ${fmtPrice(quantile(end, 0.95))}
+      (${pct(quantile(end, 0.05))} to ${pct(quantile(end, 0.95))}); ${(100 * up).toFixed(0)}% end higher than ${fmtPrice(r.price)}.`;
+    const c = this.lastBar;
+    if (c && c.t > r.t0) {
+      const k = Math.min(r.m, Math.round((c.t - r.t0) / r.S));
+      const col = r.cols[k], below = col.filter(v => v < c.c).length / r.n;
+      const p = Math.round(100 * below);
+      text += r.finished
+        ? ` <b>Run over:</b> the real price ended at the ${ordinal(r.finished.pct)} percentile of the paths.`
+        : ` Step ${k} of ${r.m}: the live price is at the <b>${ordinal(Math.max(0, Math.min(100, p)))}</b> percentile of the paths.`;
+    }
+    if (mc.history.length)
+      text += `<br>Finished runs (newest first), where the real price ended among the paths:
+        ${mc.history.map(ordinal).join(", ")} percentile. If the paths are realistic these
+        are spread evenly from 0 to 100; bunching near the ends means the spread is too narrow.`;
+    el.innerHTML = text;
+  }
+  // Called for each closed real candle: ends the run when its last minute has closed.
+  checkEnd(c) {
+    const r = this.run;
+    // the run's last bar closes with its last minute, which opens at end + S - 60
+    if (!r || r.finished || !c.closed || c.t < r.end + r.S - MIN) return false;
+    const end = r.cols[r.m];
+    r.finished = {pct: Math.round(100 * end.filter(v => v < c.c).length / r.n)};
+    this.sig = "";
+    return true;
+  }
+}
+
+const mc = {panel: null, token: 0, info: null, history: []};   // history: last 10 runs' end percentiles
+
+const mcModel = () => (mc.info.models || []).find(m => m.step === document.getElementById("mc-step").value);
+
+function showReach() {
+  const m = mcModel(), steps = +document.getElementById("mc-steps").value;
+  document.getElementById("mc-reach").textContent = m && steps ? `= ${fmtSpan(steps * m.seconds)}` : "";
+}
+
+async function newRun() {
+  if (!mc.panel || !mc.info || !mc.info.available) return;
+  const model = mcModel();
+  if (!model) return;
+  const pathsIn = document.getElementById("mc-paths"), stepsIn = document.getElementById("mc-steps");
+  const n = Math.max(1, Math.min(mc.info.max_paths, +pathsIn.value || mc.info.default_paths));
+  const m = Math.max(1, Math.min(mc.info.max_steps, +stepsIn.value || model.default_steps));
+  pathsIn.value = n; stepsIn.value = m; showReach();
+  const token = ++mc.token, status = document.getElementById("mc-status");
+  status.textContent = `simulating ${n} paths x ${m} steps of ${model.step}...`;
+  try {
+    const res = await fetch(`/api/montecarlo?asset=${encodeURIComponent(state.asset)}&step=${model.step}&paths=${n}&steps=${m}`);
+    const r = await res.json();
+    if (token !== mc.token) return;                     // a newer run, step or coin replaced it
+    if (!res.ok) { status.textContent = "no run: " + (r.error || res.status); return; }
+    mc.panel.setRun(r);
+    const drift = r.model.skill ? "" : " (no forecast skill found, so no drift: noise only)";
+    status.textContent = `${r.n_paths} paths from ${localTime(r.t0 + r.step_seconds)} - ${r.model.kind} model on the last ${r.model.lookback} bars of ${r.step}${drift}, seed ${r.seed}, ${r.seconds.toFixed(2)} s`;
+  } catch (err) {
+    if (token === mc.token) status.textContent = "no run: " + err;
+  }
+}
+
+function setupMC(snap) {
+  mc.info = snap.montecarlo || {available: false};
+  const el = document.getElementById("mc");
+  if (mc.panel) mc.panel.destroy();
+  el.innerHTML = "";
+  mc.token++;                                           // drop any run still in flight
+  for (const id of ["mc-overlay", "mchist"]) {
+    const cv = document.getElementById(id);
+    cv.getContext("2d").clearRect(0, 0, cv.width, cv.height);
+  }
+  document.getElementById("mc-stats").textContent = "";
+  mc.history = [];
+  mc.panel = new MCPanel(el, document.getElementById("mc-overlay"),
+                         document.getElementById("mchist"), document.getElementById("legend-mc"));
+  const pathsIn = document.getElementById("mc-paths"), stepsIn = document.getElementById("mc-steps");
+  const stepSel = document.getElementById("mc-step");
+  if (!mc.info.available) {
+    document.getElementById("mc-status").textContent =
+      "No path models are loaded: run `meridian models montecarlo`, then restart the forecast server.";
+    document.getElementById("mc-run").disabled = true;
+    return;
+  }
+  const previous = stepSel.value || params.get("step");
+  stepSel.innerHTML = "";
+  for (const m of mc.info.models)
+    stepSel.add(new Option(`${m.step} steps`, m.step, false, m.step === previous));
+  if (!mcModel()) stepSel.selectedIndex = 0;
+  stepSel.onchange = () => { stepsIn.value = mcModel().default_steps; mc.history = []; newRun(); };
+  pathsIn.max = mc.info.max_paths; stepsIn.max = mc.info.max_steps;
+  if (!pathsIn.value) pathsIn.value = params.get("paths") || mc.info.default_paths;
+  if (!stepsIn.value) stepsIn.value = params.get("steps") || mcModel().default_steps;
+  stepsIn.oninput = showReach;
+  document.getElementById("mc-run").disabled = false;
+  document.getElementById("mc-run").onclick = newRun;
+  newRun();
+}
+
+function mcCandle(c) {
+  if (!mc.panel) return;
+  mc.panel.addMinute(c);
+  if (!mc.panel.checkEnd(c)) return;
+  mc.history = [mc.panel.run.finished.pct, ...mc.history].slice(0, 10);
+  if (document.getElementById("mc-auto").checked) newRun();
 }
 
 const state = {asset: params.get("asset") || "BTC", latest: null, meta: {}};
@@ -257,9 +562,10 @@ async function load(asset) {
   longP.setCandles(snap.candles_1h);
   if (snap.forming) { shortP.addMinute(snap.forming); longP.addMinute(snap.forming); }
   const fc = snap.forecasts;
-  fc.forEach((r, i) => { shortP.addForecast(r, i === fc.length - 1); longP.addForecast(r, i === fc.length - 1); });
   state.latest = fc.length ? fc[fc.length - 1] : null;
+  if (state.latest) { shortP.drawCone(state.latest); longP.drawCone(state.latest); }
   renderTable(state.latest);
+  setupMC(snap);
   shortP.chart.timeScale().setVisibleLogicalRange({from: Math.max(0, snap.candles_1m.length - 180), to: snap.candles_1m.length + 72});
   longP.chart.timeScale().setVisibleLogicalRange({from: Math.max(0, snap.candles_1h.length - 120), to: snap.candles_1h.length + 76});
   showPrice(snap.forming);
@@ -281,13 +587,13 @@ function connect() {
   es.addEventListener("candle", e => {
     const c = JSON.parse(e.data);
     if (c.asset !== state.asset || !shortP) return;
-    shortP.addMinute(c); longP.addMinute(c); showPrice(c);
+    shortP.addMinute(c); longP.addMinute(c); mcCandle(c); showPrice(c);
     setStatus("live", "live - updated " + new Date().toLocaleTimeString());
   });
   es.addEventListener("forecast", e => {
     const r = JSON.parse(e.data);
     if (r.asset !== state.asset || !shortP) return;
-    shortP.addForecast(r, true); longP.addForecast(r, true);
+    shortP.drawCone(r); longP.drawCone(r);
     state.latest = r; renderTable(r);
   });
 }

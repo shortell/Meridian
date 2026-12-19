@@ -82,18 +82,66 @@ class Walk:
     importance: pd.Series            # mean gain share per feature
 
 
+CALENDAR = ("tod_sin", "tod_cos", "dow_sin", "dow_cos", "is_weekend")
+
+
+class NoiseAugment:
+    """Training-row augmentation (review-log entry 67): appends ``copies`` noisy copies
+    of the training rows. Each feature gets Gaussian noise with sd ``k`` times its own sd
+    in that training window; calendar features, times and targets are left unchanged.
+    Seeded per fold, so runs are reproducible."""
+
+    def __init__(self, k: float, copies: int = 1, skip: tuple[str, ...] = CALENDAR,
+                 seed: int = 0):
+        self.k, self.copies, self.skip, self.seed = k, copies, skip, seed
+
+    def __call__(self, train: pd.DataFrame, feats: list[str], fold: int) -> pd.DataFrame:
+        cols = [c for c in feats if c not in self.skip]
+        sd = train[cols].std().fillna(0.0).to_numpy(dtype="float64")
+        rng = np.random.default_rng((self.seed, fold))
+        parts = [train]
+        for _ in range(self.copies):
+            noisy = train.copy()
+            x = noisy[cols].to_numpy(dtype="float64")
+            noisy[cols] = x + rng.normal(size=x.shape) * (self.k * sd)
+            parts.append(noisy)
+        return pd.concat(parts, ignore_index=True)
+
+
+def relative_target(rows: pd.DataFrame, horizon: str) -> pd.Series:
+    """Market-relative, volatility-adjusted forward return: each coin's return minus the
+    mean of the coins' returns at the same time, in units of its 24h volatility x
+    sqrt(horizon). Like every target it looks forward and is never a feature."""
+    fwd = rows[f"fwd_ret_{horizon}"]
+    rel = fwd - fwd.groupby(rows["time"]).transform("mean")
+    z = rel / (rows["vol_24h"] * np.sqrt(minutes_of(horizon)))
+    return z.replace([np.inf, -np.inf], np.nan)
+
+
 def walk(df: pd.DataFrame, horizon: str, settings: Settings, feats: list[str],
-         kind: str, transform: Callable[[], Any] | None = None) -> Walk:
+         kind: str, transform: Callable[[], Any] | None = None,
+         augment: Callable[[pd.DataFrame, list[str], int], pd.DataFrame] | None = None,
+         target_kind: str = "voladj") -> Walk:
     """Walk-forward predictions of one LightGBM model (``kind`` = "ret" or "vol").
 
     ``transform`` (Stage 5): a factory of objects with ``fit(train, feats, target,
     cutoff)`` and ``transform(frame) -> DataFrame``. A fresh one is fitted on each
     fold's training rows only, and its output replaces ``feats`` as model inputs.
+    ``augment`` (entry 67): ``augment(train, feats, fold)`` returns the training rows to
+    fit on (e.g. with noisy copies added); test rows are never touched.
+    ``target_kind`` (returns only): "voladj" (default) or "relative"
+    (:func:`relative_target`). Either way, predictions are scored on the real return.
     """
     h = pd.Timedelta(minutes=minutes_of(horizon))
     rows = horizon_rows(df, horizon, settings)
     if kind == "ret":
         target, real, objective = f"fwd_ret_{horizon}_voladj", f"fwd_ret_{horizon}", "huber"
+        if target_kind == "relative":
+            target = f"fwd_ret_{horizon}_relative"
+            rows = rows.assign(**{target: relative_target(rows, horizon)})
+            rows = rows[rows[target].notna()]
+        elif target_kind != "voladj":
+            raise ValueError(f"unknown target_kind {target_kind}")
     else:
         target = real = f"fwd_rv_{horizon}_ratio"
         objective = "l2"
@@ -105,6 +153,8 @@ def walk(df: pd.DataFrame, horizon: str, settings: Settings, feats: list[str],
         if len(train) < 1000 or test.empty:
             continue
         cols = feats
+        if augment is not None:
+            train = augment(train, feats, k)
         if transform is not None:
             tr = transform().fit(train, feats, target, fold.test_start)
             train = pd.concat([train[["time"]], tr.transform(train), train[[target]]], axis=1)
@@ -150,10 +200,31 @@ def base_walk(df: pd.DataFrame, horizon: str, settings: Settings, kind: str) -> 
 
 
 # ---------------------------------------------------------------------- scoring
+def daily_xs_ic(pred: pd.DataFrame, min_assets: int = 3) -> pd.Series:
+    """Cross-coin skill: at each time, the rank correlation of ``pred`` and ``real``
+    across coins (times with at least ``min_assets`` coins), averaged per UTC day."""
+    d = pred.loc[pred["pred"].notna() & pred["real"].notna(), ["time", "pred", "real"]]
+    n = d.groupby("time")["pred"].transform("size")
+    d = d[n >= min_assets]
+    g = d.groupby("time")
+    pm = g["pred"].rank() - (g["pred"].transform("size") + 1) / 2
+    rm = g["real"].rank() - (g["real"].transform("size") + 1) / 2
+    t = d["time"]
+    num = (pm * rm).groupby(t).sum()
+    den = np.sqrt((pm ** 2).groupby(t).sum() * (rm ** 2).groupby(t).sum())
+    per_time = (num / den.where(den > 0)).fillna(0.0)   # a flat forecast scores 0
+    return per_time.groupby(per_time.index.floor("D")).mean()
+
+
 def compare_returns(base: pd.DataFrame, cand: pd.DataFrame, horizon: str) -> dict:
     b, c = daily_ic(base), daily_ic(cand)
     days = b.index.intersection(c.index)
     diff = (c[days] - b[days]).to_numpy()
+    xb, xc = daily_xs_ic(base), daily_xs_ic(cand)
+    xdays = xb.index.intersection(xc.index)
+    xdiff = (xc[xdays] - xb[xdays]).to_numpy()
+    fold_of_day = base.groupby(base["time"].dt.floor("D"))["fold"].first()
+    xfold = pd.Series(xdiff, index=xdays).groupby(fold_of_day.reindex(xdays)).mean()
     fb = base.groupby("fold").apply(lambda g: rank_ic(g["pred"], g["real"]),
                                     include_groups=False)
     fc = cand.groupby("fold").apply(lambda g: rank_ic(g["pred"], g["real"]),
@@ -162,7 +233,11 @@ def compare_returns(base: pd.DataFrame, cand: pd.DataFrame, horizon: str) -> dic
     return {"ic_base": float(b[days].mean()), "ic_cand": float(c[days].mean()),
             "ic_gain": float(diff.mean()), "t": newey_west_t(diff, nw_lags(len(days), horizon)),
             "folds_better": int((fold_gain > 0).sum()), "folds": len(fold_gain),
-            "fold_gain": [round(float(v), 4) for v in fold_gain], "days": len(days)}
+            "fold_gain": [round(float(v), 4) for v in fold_gain], "days": len(days),
+            "xs_base": float(xb[xdays].mean()), "xs_cand": float(xc[xdays].mean()),
+            "xs_gain": float(xdiff.mean()) if len(xdiff) else float("nan"),
+            "xs_t": newey_west_t(xdiff, nw_lags(len(xdays), horizon)),
+            "xs_folds_better": int((xfold > 0).sum())}
 
 
 def compare_volatility(base: pd.DataFrame, cand: pd.DataFrame, horizon: str) -> dict:

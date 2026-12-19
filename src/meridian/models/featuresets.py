@@ -18,6 +18,7 @@ import hashlib
 import inspect
 import json
 import logging
+import re
 import time
 from collections.abc import Callable
 
@@ -70,11 +71,42 @@ def family_names(families: list[str]) -> list[str]:
 
 
 def return_features(settings: Settings, horizon: str) -> list[str]:
-    return FEATURE_NAMES + family_names(return_families(settings, horizon))
+    feats = FEATURE_NAMES + family_names(return_families(settings, horizon))
+    return cap_lookback(feats, settings.models.max_lookback.get(horizon))
 
 
 def volatility_features(settings: Settings, horizon: str) -> list[str]:
-    return FEATURE_NAMES + family_names(volatility_families(settings, horizon))
+    feats = FEATURE_NAMES + family_names(volatility_families(settings, horizon))
+    return cap_lookback(feats, settings.models.volatility_max_lookback.get(horizon))
+
+
+# ------------------------------------------------------------------ lookbacks
+_WINDOW = re.compile(r"^\d+[mhd]$")
+# Base features whose name does not show their longest window.
+_LOOKBACK_OVERRIDES = {"range_1h": "24h"}        # 1h range divided by 24h volatility
+
+
+def feature_lookback(name: str) -> pd.Timedelta:
+    """How far back a feature reads: the longest window in a base feature's name
+    (``rel_volume_15m_24h`` -> 24h; calendar features -> 0), or the family's declared
+    lookback for research-family features."""
+    if name in _LOOKBACK_OVERRIDES:
+        return parse_duration(_LOOKBACK_OVERRIDES[name])
+    for fam in FAMILIES.values():
+        if name in fam.features:
+            return parse_duration(fam.lookback)
+    if name not in FEATURE_NAMES:
+        raise KeyError(f"unknown feature {name}")
+    windows = [parse_duration(t) for t in name.split("_") if _WINDOW.match(t)]
+    return max(windows, default=pd.Timedelta(0))
+
+
+def cap_lookback(features: list[str], limit: str | None) -> list[str]:
+    """``features`` that read no further back than ``limit`` (all of them if None)."""
+    if not limit:
+        return list(features)
+    cap = parse_duration(limit)
+    return [f for f in features if feature_lookback(f) <= cap]
 
 
 def all_families(settings: Settings, horizons: list[str] | None = None) -> list[str]:

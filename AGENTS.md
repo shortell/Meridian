@@ -517,6 +517,11 @@ only (2025+ was not examined). They refine the sections above.
    Confirmed by experiment (2026-12-17): cluster pruning, PCA, PLS, kernel PCA, an MLP
    bottleneck and UMAP were all worse than keeping every feature, whether they
    replaced the features or were added to them (docs/review-log.md, entry 58).
+   Lookback limits (2026-12-19, review-log entries 66-66b): the 5-minute return model
+   uses features up to 4 hours back and the 15-minute one up to 24 hours; the 5-minute
+   volatility model up to 24 hours. Every other model keeps all features, because shorter
+   windows cost accuracy. Noise augmentation and a market-relative target were tested
+   and not adopted (entry 67b).
 5. **Scale-free features only:** raw prices never enter a model. Use log returns, ratios to
    moving averages, ranges and ATR divided by price, and volume relative to its own history.
    This is enforced by tests.

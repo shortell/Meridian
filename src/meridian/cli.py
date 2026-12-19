@@ -636,6 +636,35 @@ def cmd_models_train(app: App, args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_models_montecarlo(app: App, args: argparse.Namespace) -> int:
+    from meridian.models import montecarlo as mc
+    from meridian.models.dataset import research_panel
+
+    configured = app.settings.montecarlo.models
+    labels = args.steps or list(configured)
+    unknown = [s for s in labels if s not in configured]
+    if unknown:
+        print(f"No settings for step(s) {', '.join(unknown)}: add them under "
+              "montecarlo.models in settings.yaml.")
+        return 1
+    if not labels:
+        print("No path models configured (montecarlo.models in settings.yaml).")
+        return 1
+    print("Loading research minutes (before the hold-out) ...")
+    closes = research_panel(app.processed, app.settings)["close"]
+    for label in labels:
+        cfg = configured[label]
+        print(f"Training the {label} path model (lookback {cfg.lookback} bars, {cfg.model}"
+              f"{'' if cfg.use_model else ', no drift'}) ...")
+        model = mc.train(app.settings, closes, label)
+        out = mc.save(model, app.settings)
+        m = model.manifest
+        print(f"  saved {label} {model.version} to {out} ({m['rows']:,} rows; residual "
+              f"mean {m['residual_mean']:+.4f}, sd {m['residual_sd']:.3f})")
+    print("Restart `meridian predict run` (or the dashboard) to use them.")
+    return 0
+
+
 def cmd_models_status(app: App, args: argparse.Namespace) -> int:
     from meridian.models.run import latest_evaluation, load_bundle
 
@@ -678,12 +707,21 @@ def cmd_predict_run(app: App, args: argparse.Namespace) -> int:
         persist = lambda: collector.run_cycle(["1m"])  # noqa: E731
         print("Bringing stored 1m candles up to date ...")
         persist()
+    from meridian.models import montecarlo as mc
+
+    path_models = mc.load_all(settings)
+    if path_models:
+        print(f"Monte Carlo path models: {', '.join(path_models)}")
+    else:
+        print("Monte Carlo panel off: no path models yet (`meridian models montecarlo`).")
     broadcaster = Broadcaster()
     predictor = LivePredictor(settings, app.processed, app.make_source(), bundle,
-                              publish=broadcaster.publish, persist=persist)
+                              publish=broadcaster.publish, persist=persist,
+                              path_models=path_models)
     predictor.warm_up()
     server = ForecastServer(predictor.snapshot, broadcaster, host=args.address,
-                            port=args.port or settings.models.live_port).start()
+                            port=args.port or settings.models.live_port,
+                            montecarlo=predictor.montecarlo).start()
     print(f"Live forecasts with model bundle {bundle.version} (display only; no trading).")
     print(f"Chart: {server.url}   (also in the dashboard's Live market tab). Ctrl+C to stop.")
     try:
@@ -944,6 +982,11 @@ def build_parser() -> argparse.ArgumentParser:
     mp.set_defaults(func=cmd_models_evaluate)
     mp = msub.add_parser("train", help="fit the selected models on all research data")
     mp.set_defaults(func=cmd_models_train)
+    mp = msub.add_parser("montecarlo", help="train the recursive path models behind the "
+                                            "chart's Monte Carlo panel")
+    mp.add_argument("--steps", nargs="+", metavar="STEP",
+                    help="only these step sizes, e.g. 1m 15m (default: all configured)")
+    mp.set_defaults(func=cmd_models_montecarlo)
     mp = msub.add_parser("status", help="show the live model bundle and its evaluation")
     mp.set_defaults(func=cmd_models_status)
     mp = msub.add_parser("backtest", help="forecast strategies vs baselines on the "

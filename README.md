@@ -601,9 +601,35 @@ http://localhost:8765 directly. To run it without the dashboard, use `meridian p
   feature families and band scale.
 - Candles and forecasts are **pushed** to the browser (Server-Sent Events), and the chart
   only appends them. Nothing reloads, and zoom and scroll are kept.
-- Two panels: the next hour on 1m candles, and the next days on 1h candles.
-- Each horizon has a coloured "trail" of where its earlier forecasts said the price would
-  be, drawn at the time they were for, so you can compare them with what happened.
+- Two forecast panels: the next hour on 1m candles, and the next days on 1h candles. Only
+  the newest forecast is drawn, from the latest candle forward.
+- **Monte Carlo panel** (between the two): simulated price paths from recursive models,
+  one per step size. Choose the step in the **Step** menu: 1m, 5m, 15m, 30m, 1h, 4h,
+  24h or 3d. Each model forecasts its next bar from its last few bars, adds a random shock
+  sized like its past errors, then feeds that bar back in and repeats. Longer steps reach
+  further: by default 1m x 60 = 1 hour, 15m x 32 = 8 hours, 4h x 42 = a week, and
+  3d x 20 = two months. Up to 1,000 paths and 240 steps are allowed.
+  - Candles are drawn at the step's bar size, aligned to the run, and real candles arrive
+    on top as time passes.
+  - On the right: a histogram of where the paths end, on the same price axis, with the
+    median, the 5th and 95th percentiles, and the live price.
+  - Below: the live price's percentile among the paths. A new run starts when the last
+    bar closes, and the last 10 runs' end percentiles are listed. If the paths are
+    realistic, those percentiles spread evenly from 0 to 100.
+  - **How honest the spread is (2022-2024 tests):**
+    - 1m: 54 / 81 / 92% of outcomes fell inside the 50 / 80 / 95% ranges.
+    - Longer steps: 39-48 / 65-74 / 84-91%, so the ranges are somewhat too narrow.
+    - Beyond the first few steps the paths have no directional edge over pure noise.
+    - 3d has no forecast skill at all and runs on noise only.
+    - With short windows, a few paths per run can spiral (a known open issue).
+
+    Read the panel as a range, not a call (review-log entries 68-71).
+  - Train or refresh the path models with the command below (or add `--steps 1m 15m` for
+    some), then restart the forecasts:
+
+    ```
+    uv run meridian models montecarlo
+    ```
 - A table shows every horizon's latest forecast, range, walk-forward IC and skill label.
 - Every forecast is appended to `data/predictions/<date>.jsonl`, a growing forward-test
   record.

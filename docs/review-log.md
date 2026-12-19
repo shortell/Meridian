@@ -476,6 +476,240 @@ until you review). Everything runs on 2020-08-11 to 2024-12-31; the hold-out is 
         momentum's Monday buys by a few hours when the 24h forecast is negative), which
         costs no extra turnover.
 
+### Lookback windows per horizon (your request, 2026-12-17)
+
+You asked that each horizon's lookback windows suit its horizon. Until now every horizon
+used every base window, up to 7 days, and 1h, 4h and 24h also had families reaching back
+14-90 days. Of the 46 base features, 26 look back 4 hours or less, 20 look back exactly
+24 hours, and 6 look back 3-7 days.
+
+66. **[default] Lookback caps, rule fixed before the run** (`experiments/lookback_caps.py`).
+    - Each feature's lookback is its longest window. `range_1h` counts as 24h, because it
+      is divided by 24h volatility. Family features use the family's declared lookback.
+    - Caps tested: 5m, 15m and 30m at 1h / 4h / 24h; 1h at 4h / 24h / 3d / 7d;
+      4h at 24h / 3d / 7d / 14d; 24h at 3d / 7d; 3d at 3d. Each is compared with the
+      current uncapped set in the lab's walk-forward.
+    - **Returns:** a cap is acceptable if IC falls by no more than 0.002 and t > -2.
+      **Volatility:** acceptable if the squared-error t > -2 and R2 falls by no more
+      than 0.005.
+    - Each horizon adopts its shortest acceptable cap. If none is acceptable, the
+      horizon stays uncapped and the cost goes to you to decide.
+    - The chart now draws only the latest forecast, from the current candle forward. The
+      coloured lines showing past forecasts over past candles are gone.
+
+66b. **[default] Result: short windows suit only the shortest price models; adopted by
+    the rule** (`experiments/results/lookback_caps_20261219T023804Z.json`;
+    `models.max_lookback` and `models.volatility_max_lookback` in settings.yaml).
+    - **Return models** (daily IC, uncapped -> capped):
+      - 5m: 4 hours. IC 0.0588 -> 0.0583 (t -1.2); 1 hour lost 0.0028 (t -7.0).
+      - 15m: 24 hours. 0.0786 -> 0.0786; 4 hours lost 0.0031 (t -4.8).
+      - 30m: 24 hours. 0.0921 -> 0.0921; 4 hours lost 0.0093 (t -9.1).
+      - 1h, 4h and 24h: uncapped. Even the longest caps tested lost 0.008-0.031 IC (t
+        -2.2 to -5.5): the 30-90 day `memory` family and the 7-day features carry real
+        information for these horizons.
+      - 3d: 3 days. 0.0424 -> 0.0416 (t -0.1).
+    - **Volatility models:** only 5m can be capped (24 hours, R2 0.4916 unchanged). From
+      15m up, every cap cost R2 with t between -4.4 and -27, so long history matters for
+      volatility at every horizon.
+    - **Answer to your question:** yes, 7 days was too far back for the 5-minute price
+      forecast (4 hours is enough), and a day is enough for 15 and 30 minutes. For an
+      hour and longer, and for volatility, the long windows earn their place.
+    - **Full evaluation check (2026-12-19), as in Stage 6:** with all four caps
+      the production walk-forward agreed at 5m (IC 0.0462 -> 0.0449, inside the 0.002
+      margin) and 15m (0.0482 -> 0.0479). It disagreed at 30m (0.0520 -> 0.0400) and at
+      3d (0.0197 -> -0.0013; no skill either way). Like fragility at 15m and 3d in Stage
+      6, the 30m and 3d caps were therefore dropped. **Adopted:** 5m price 4 hours, 15m
+      price 24 hours, 5m volatility 24 hours. The models were then re-evaluated and
+      retrained.
+
+### Sharper forecasts? Noise augmentation and a market-relative target (2026-12-17)
+
+You asked whether the models just learn to predict "flat" because that minimizes error.
+They are trained to forecast the expected return, which is close to zero because returns
+are mostly noise; making forecasts bigger without new information adds error. Skill is
+measured by ranking (IC), which forecast size does not affect. These two tests target
+ranking skill directly.
+
+67. **[default] Rule fixed before the run** (`experiments/augment_target.py`; runs after
+    the entry-66 caps are adopted, on 15m / 1h / 4h / 24h / 3d).
+    - **A, noise augmentation (your idea):** one noisy copy of each training row is
+      added. Each feature gets noise with sd k × its own training-window sd, for
+      k = 0.05, 0.10 or 0.25 ("±0.5 with sd 0.1" has to be relative to each feature's
+      scale). Calendar features, times and targets are not changed, and test rows are
+      never touched. `A_ens` averages the plain and k = 0.10 models. Adopted if, on at
+      least one horizon, t ≥ 3.52 with 4 of 7 periods better, and no horizon loses more
+      than 0.002 IC.
+    - **B, market-relative target:** train on each coin's return minus the 5-coin mean,
+      which removes the market move (mostly unpredictable) from the target. Scored on
+      real returns, both pooled daily IC and cross-coin IC. Adopted at a horizon if the
+      cross-coin gain has t ≥ 3.52 with 4 of 7 periods better and the daily IC loses no
+      more than 0.002. A cross-coin win that costs daily IC is reported, not adopted.
+    - **Already in place, not retested:** one pooled model per horizon for all 5 coins;
+      ridge / LightGBM / average chosen per horizon; LightGBM averaged over 3 seeds.
+      Time of day and day of week enter as sine and cosine. Feature reduction was
+      rejected in entry 58.
+
+67b. **[default] Result: nothing adopted** (`experiments/results/
+    augment_target_20261219T032821Z.json`; run on the feature sets after the lookback
+    caps).
+    - **A, noise augmentation (your idea):** no noise level won on any horizon. Small
+      losses at 4h and 24h: k=0.05 lost 0.008 IC at 4h (t -2.5), and k=0.25 lost at
+      1h, 4h and 24h. A_ens, the average of plain and augmented models, was neutral
+      (+0.0001 to +0.010, best t 2.0 at 3d, under the 3.52 bar), so it is not adopted
+      either. With about 1.6M training rows the trees are not short of data, and
+      jittering the features only blurs a weak signal, as expected.
+    - **B, market-relative target:** it gives up calling the market's direction, so
+      daily IC collapses (15m 0.079 -> 0.034, 1h 0.123 -> 0.001, 4h and 24h negative).
+      In return it ranks the coins against each other better, clearly so at 15m
+      (cross-coin IC 0.047 -> 0.053, t 4.8) and possibly at 4h and 3d (t 1.6-2.0). By
+      the rule this is reported, not adopted. It does not suit the chart, which shows
+      each coin's own expected move. It may suit a future allocation tilt, which only
+      needs the ranking.
+    - **What does make forecasts sharper here:** the lookback caps (entry 66b) and the
+      families from Stage 6. Small, steady IC is what these markets give; making the
+      forecasts look bigger would only add error.
+
+### Recursive 1-minute model and Monte Carlo paths (your request, 2026-12-18)
+
+You asked for a model that forecasts 1 minute ahead from the last n minutes, fed back
+into itself to reach further out, with noise added so many paths can be simulated and
+watched against reality, and the distribution of outcomes shown on the right.
+
+68. **[default] Design and rule fixed before the run** (`src/meridian/models/montecarlo.py`,
+    `experiments/path_model.py`).
+    - **Inputs only from the path itself:** the last n 1-minute returns (10 single lags,
+      then blocks), their volatility, and time of day. Volume, order flow and the other
+      coins cannot be recomputed on a simulated path, so they are left out. All inputs
+      are in units of the window's volatility (scale-free); one model covers all 5 coins.
+    - **Step noise:** the model's standardized forecast errors, bootstrapped (keeps the
+      fat tails), times the window's current volatility. Volatility is recomputed from
+      each simulated window, so calm and violent stretches persist as in real markets.
+    - **Window noise (option):** the past minutes are perturbed by each coin's
+      microstructure noise (Roll estimate from the bid-ask bounce). The last price is
+      kept, so every path starts at the live price.
+    - **Lookback and model:** n in 15 / 30 / 60 / 120 / 240, ridge or LightGBM, scored by
+      daily IC of the next minute over 2022-2024. Choice: the simplest within 0.002 of
+      the best. If its t < 3, the paths run with zero drift (noise only).
+    - **Noise size:** residual scale 0.8 / 0.9 / 1.0 / 1.1 / 1.25, Gaussian instead of
+      bootstrap, and window noise on or off. Scored on 1,050 real starts × 200 paths by
+      CRPS of the 15- and 60-minute outcome, with coverage of the 50 / 80 / 95% ranges.
+      Choice: lowest 60-minute CRPS; Gaussian or window noise only if more than 0.5%
+      better. A no-model control shows whether the forecasts add anything over noise.
+    - **Expectation:** the 1-minute forecasts are tiny, so the average path will be
+      almost flat. The value is in a realistic spread, with fat tails and volatility
+      clustering, which the coverage check tests directly.
+
+69. **[default] Result: 240 minutes, LightGBM, Gaussian noise; adopted by the rule**
+    (`experiments/results/path_model_20261218T064215Z.json`; `montecarlo:` in
+    settings.yaml; path model `20261218T064408Z`, 2.3M training rows).
+    - **1-minute skill** (daily IC, 2022-2024): every option is strong, 0.075-0.083 with
+      t 21-25; LightGBM beats ridge at every lookback. The best is 240 minutes with
+      LightGBM (0.083, t 24.3), and it is the only option within 0.002 of the best
+      (120 minutes with LightGBM: 0.081).
+    - **Noise** (CRPS x 1e4 of the 15 / 60-minute log return; coverage of 50 / 80 / 95%):
+
+      ```
+      B080   19.34 / 38.21   0.44 0.69 0.85
+      B090   19.32 / 38.42   0.49 0.74 0.89
+      B100   19.47 / 38.71   0.52 0.79 0.92
+      B110   19.65 / 39.42   0.57 0.83 0.94
+      B125   19.94 / 40.91   0.62 0.88 0.96
+      G100   19.24 / 37.54   0.54 0.81 0.92   <- chosen
+      W100   19.41 / 38.75   0.53 0.79 0.92
+      C100   19.40 / 38.87   0.60 0.85 0.95   (no-model control)
+      ```
+
+      Gaussian noise at the model's own error size is 1.8% better than the best
+      bootstrap option, above the 0.5% bar. Its ranges are close to honest: 54 / 81 / 92%
+      for 50 / 80 / 95%, so the far tails are a little thin. Window noise (W100) did not
+      help, so it is off.
+    - **The catch, as expected:** over 60 minutes, paths driven by the model are no
+      better than the same noise with zero drift (CRPS gain 0.00002, t 0.63). The
+      1-minute skill is real, but fed back into itself it fades within minutes. The
+      panel's value is a realistic spread, not a direction call.
+    - **Speed:** 100 paths x 60 minutes in 0.3 s; 1,000 x 240 in about 1 s.
+    - **Fix found on the way:** `vr15` became log(0) = -inf after 15 perfectly flat
+      minutes. It is now floored at -5 (tested). LightGBM's splits are unchanged.
+    - **Chart:** a Monte Carlo panel in the live chart (display only). Paths are coloured
+      by whether they end above or below the start, with the median and the 95% band.
+      Real 1-minute candles arrive on top. The histogram of end prices sits on the same
+      price axis, with the live price's percentile among the paths. A new run starts when
+      a run's last minute closes. The last 10 runs' end percentiles are listed as a live
+      calibration check: they should spread evenly from 0 to 100.
+
+70. **[your request, 2026-12-18] One recursive model per horizon; rule fixed before the
+    run** (`experiments/step_models.py`). You asked for Monte Carlo at every horizon, with
+    each horizon's model stepping by its own size: the 15-minute model recurses further
+    than the 1-minute one, and the 3-day model further than the 24-hour one.
+    - **Design:** the 1-minute model's design at bar sizes 5m, 15m, 30m, 1h, 4h, 24h and
+      3d. Inputs are the last n bar returns (10 lags, then blocks), their volatility, the
+      time of day, and from 1h up the day of week. Bars are right-aligned to the
+      decision time, and training uses every bar alignment on a grid (5 minutes for 5m
+      and 15m, up to 2 hours for 3d). Each step's lookback stays within the live candle
+      window: at most 90 days.
+    - **Lookbacks tested (bars):**
+      - 5m and 1h: 12 / 24 / 48 / 96 / 192;
+      - 15m and 30m: 8 / 16 / 32 / 64 / 128;
+      - 4h: 12 / 24 / 48 / 96 / 180;
+      - 24h: 10 / 20 / 30 / 45 / 60;
+      - 3d: 5 / 10 / 15 / 20 / 29.
+    - **Model rule:** each lookback with ridge and with LightGBM, as for 1 minute. Pick the
+      simplest within 0.002 daily IC of the best. If its Newey-West t is under 3 (lags of
+      at least twice the step in days), the paths run with zero drift.
+    - **Noise rule:** residuals bootstrapped at 0.8 / 0.9 / 1.0 / 1.1 / 1.25x, or
+      Gaussian, plus a no-model control. Scored by CRPS at the full default reach and at
+      a quarter of it; Gaussian is chosen only if more than 0.5% better. Window noise is
+      not tested: it is microstructure noise, negligible at 5 minutes and up, and it
+      did not help even at 1 minute.
+    - **Default reach (steps):** 5m x 48 (4 h), 15m x 32 (8 h), 30m x 48 (1 day), 1h x 48
+      (2 days), 4h x 42 (1 week), 24h x 30 (1 month), 3d x 20 (2 months).
+    - **Expectation:** little skill at 30m and above (the horizon models' ICs are
+      0.02-0.05 and these see far fewer inputs), so several steps may run with zero
+      drift. The noise check matters most there: volatility clustering in the window
+      should still give honest ranges.
+    - **Chart:** a Step menu in the Monte Carlo panel, with candles at the step's bar size
+      aligned to the run. 1m stays as chosen in entry 69.
+    - **Added before any result was seen (same day, while the run was on 5m): a
+      runaway guard.** In a UI check, a throwaway 3d model fitted on 95 days of
+      falling prices compounded "down follows down" into a 90% crash. One-bar skill
+      does not rule that out. So if the model's paths score worse than the no-drift
+      control at the full reach (CRPS difference t below -2; the run saves both), that
+      step also runs with zero drift. It is applied mechanically to the saved results.
+
+71. **[default] Result: a model for every step; six have skill, 3d runs on noise**
+    (`experiments/results/step_models_20261219T020406Z.json`; `montecarlo.models` in
+    settings.yaml; models trained 2026-12-19).
+
+    ```
+    step  lookback      model  1-step IC (t)   noise          coverage 50/80/95% at reach
+    5m    24 (2 h)      lgbm   0.049 (24)      bootstrap 0.9  46 / 74 / 88  (48 steps, 4 h)
+    15m   16 (4 h)      lgbm   0.069 (30)      bootstrap 0.8  39 / 65 / 84  (32 steps, 8 h)
+    30m   16 (8 h)      lgbm   0.083 (33)      bootstrap 0.9  44 / 72 / 90  (48 steps, 1 day)
+    1h    24 (1 day)    lgbm   0.104 (21)      bootstrap 0.9  47 / 73 / 89  (48 steps, 2 days)
+    4h    12 (2 days)   lgbm   0.100 (13)      bootstrap 0.9  39 / 70 / 91  (42 steps, 1 week)
+    24h   20 (20 days)  lgbm   0.092 (7.4)     bootstrap 0.9  48 / 72 / 84  (30 steps, 1 month)
+    3d    29 (87 days)  none   0.037 (1.4)     gaussian 1.0   57 / 79 / 90  (20 steps, 2 months)
+    ```
+
+    - **LightGBM beats ridge everywhere.** From 1h up, ridge's one-step IC is often
+      negative (down to -0.09 at 3d): it fits a linear trend that does not hold out of
+      sample. 3d has no skill at any lookback, so its paths are noise only.
+    - **Runaway guard:** no step's paths scored worse than zero drift (t from -0.1 to
+      +2.9; only 1h is clearly better, t 2.9), so it did not apply. As at 1 minute, the
+      one-step skill barely carries over a full run: the spread is what is useful.
+    - **Noise:** the CRPS rule picked a slightly narrow spread (0.8-0.9x the residuals)
+      at every step. As a result the central ranges are too narrow: 39-48% of outcomes
+      fell in the 50% range and 65-74% in the 80% range. The 95% range caught 84-91%.
+      The 1.0x options were closer to nominal coverage but scored slightly worse on
+      CRPS; the rule was fixed, so it stands.
+    - **Open issue, seen in the chart:** with a short window (12 bars at 4h), a few paths
+      in each run spiral upward or downward. A big simulated shock raises the window's
+      volatility, which makes the next shocks bigger. Coverage and CRPS barely register
+      a handful of extreme paths, so the test did not catch it. A volatility ceiling, or
+      a slower volatility measure, would be its own pre-registered test; it is not
+      changed here.
+    - **Speed:** 1,000 paths run in 0.03-0.26 s for every step.
+
 ---
 
 ## Milestone 8 - Trading on forecasts (research backtest)

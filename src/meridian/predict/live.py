@@ -20,6 +20,11 @@
 * **Record.** Every forecast is appended to ``data/predictions/<UTC date>.jsonl``, so live
   accuracy can be measured later; closed candles are saved to the store once a minute.
 
+* **Monte Carlo.** If recursive path models are trained (``models/montecarlo.py``; one
+  per step size), :meth:`LivePredictor.montecarlo` simulates price paths from the last
+  closed candles on request (the chart's Monte Carlo panel). The candle window is kept
+  long enough for the longest path model's lookback.
+
 Forecasts never place trades (AGENTS.md section 11, decision 2).
 """
 
@@ -58,6 +63,25 @@ def candle_event(asset: str, row: pd.Series, closed: bool) -> dict:
     return {"asset": asset, "t": _sec(row["timestamp"]), "o": float(row["open"]),
             "h": float(row["high"]), "l": float(row["low"]), "c": float(row["close"]),
             "closed": closed}
+
+
+def aligned_bars(df: pd.DataFrame, t_end: pd.Timestamp, step: int, limit: int) -> list[dict]:
+    """The last ``limit`` OHLC bars of ``step`` minutes from 1m candles ``df``
+    (``timestamp`` = open time), right-aligned so the newest bar closes at ``t_end``.
+    Each bar's ``t`` is its open time in seconds; bars with under half their minutes
+    (the oldest, cut off by the window, or a data gap) are left out."""
+    if step == 1:
+        sub = df[df["timestamp"] + MINUTE <= t_end].tail(limit)
+        return [{"t": _sec(r.timestamp), "o": float(r.open), "h": float(r.high),
+                 "l": float(r.low), "c": float(r.close)} for r in sub.itertuples()]
+    back = ((t_end - MINUTE - df["timestamp"]) // (step * MINUTE)).astype("int64")
+    d = df.assign(j=back)
+    d = d[(d["j"] >= 0) & (d["j"] < limit)]
+    g = d.groupby("j").agg(o=("open", "first"), h=("high", "max"), l=("low", "min"),
+                           c=("close", "last"), m=("close", "size"))
+    g = g[g["m"] * 2 >= step].sort_index(ascending=False)    # drop a mostly-missing bar
+    return [{"t": _sec(t_end - (int(j) + 1) * step * MINUTE), "o": float(r.o),
+             "h": float(r.h), "l": float(r.l), "c": float(r.c)} for j, r in g.iterrows()]
 
 
 def forecast_record(bundle: Bundle, t: pd.Timestamp, asset: str, features: pd.Series,
@@ -116,8 +140,10 @@ class LivePredictor:
     def __init__(self, settings: Settings, store: OhlcvStore, source: Any, bundle: Bundle,
                  *, publish: Publish | None = None, persist: Callable[[], Any] | None = None,
                  clock: Callable[[], pd.Timestamp] | None = None,
-                 log: PredictionLog | None = None):
+                 log: PredictionLog | None = None,
+                 path_models: dict[str, Any] | None = None):
         self.settings, self.store, self.source, self.bundle = settings, store, source, bundle
+        self.path_models = dict(path_models or {})
         self.assets = list(settings.ingestion.assets)
         self.publish = publish or (lambda event, data: None)
         self.persist = persist
@@ -125,6 +151,8 @@ class LivePredictor:
         self.log = log or PredictionLog(settings.paths.predictions_dir)
         self.families = bundle_families(bundle)
         self.keep = live_lookback(settings, self.families)
+        for m in self.path_models.values():         # a path model's window, plus a bar
+            self.keep = max(self.keep, (m.n + 2) * m.step * MINUTE)
         self.grace = pd.Timedelta(seconds=settings.ingestion.close_grace_seconds)
         self.lock = threading.Lock()
         self.closed: dict[str, pd.DataFrame] = {}
@@ -249,6 +277,62 @@ class LivePredictor:
                 logger.exception("live forecast step failed; retrying")
             stop.wait(max(0.0, period - (time.monotonic() - started)))
 
+    # ------------------------------------------------------------- monte carlo
+    def montecarlo(self, asset: str, step: str | None = None, n_paths: int | None = None,
+                   steps: int | None = None, seed: int | None = None,
+                   history: int = 120) -> dict:
+        """Simulated price paths for ``asset`` from the path model of ``step`` (e.g.
+        "15m"; default: the shortest), starting at the last closed minute.
+
+        Bars are right-aligned to that minute's close ``t_end``: bar 0 covers the ``step``
+        minutes up to ``t_end`` and is drawn at its open time ``t0`` = t_end - step. Path
+        point k is the simulated close of bar k after it, drawn at t0 + k x step (point
+        0 = bar 0's real close). ``candles`` are up to ``history`` real bars on the same
+        alignment, so the chart can lay new candles on top as they arrive. Raises
+        KeyError (unknown asset), LookupError (no such path model) or ValueError (not
+        enough recent candles)."""
+        if asset not in self.assets:
+            raise KeyError(asset)
+        if not self.path_models:
+            raise LookupError("no path models; run `meridian models montecarlo`")
+        step = step or next(iter(self.path_models))
+        if step not in self.path_models:
+            raise LookupError(f"no {step} path model")
+        model = self.path_models[step]
+        cfg, mcfg = self.settings.montecarlo, self.settings.montecarlo.models.get(step)
+        default_steps = mcfg.default_steps if mcfg else 60
+        n_paths = int(min(max(n_paths or cfg.default_paths, 1), cfg.max_paths))
+        steps = int(min(max(steps or default_steps, 1), cfg.max_steps))
+        s = model.step * MINUTE
+        with self.lock:
+            df = self.closed.get(asset)
+            need = (max(model.n, history) + 2) * model.step
+            df = df.tail(need).copy() if df is not None else None
+        if df is None or df.empty:
+            raise ValueError(f"no candles for {asset} yet")
+        t_end = df["timestamp"].iloc[-1] + MINUTE            # close of the last closed minute
+        minute_closes = df.set_index(df["timestamp"] + MINUTE)["close"]
+        grid = pd.date_range(end=t_end, periods=model.n * model.step + 1, freq="min")
+        minute_closes = minute_closes.reindex(minute_closes.index.union(grid)).ffill()
+        bar_times = pd.date_range(end=t_end, periods=model.n + 1, freq=s)
+        closes = minute_closes.reindex(bar_times).to_numpy()
+        if not np.isfinite(closes).all():
+            raise ValueError(f"not enough recent candles for {asset} at {step} steps")
+        seed = int(seed) if seed is not None else int(np.random.default_rng().integers(2**31))
+        started = time.perf_counter()
+        paths = model.simulate(closes, t_end, asset, steps, n_paths, seed=seed)
+        t0 = t_end - s
+        return {"asset": asset, "step": step, "step_seconds": model.step * 60,
+                "t0": _sec(t0), "price": float(closes[-1]), "steps": steps,
+                "n_paths": n_paths, "seed": seed,
+                "seconds": round(time.perf_counter() - started, 3),
+                "paths": np.round(paths, 8).tolist(),
+                "candles": aligned_bars(df, t_end, model.step, history),
+                "model": {"version": model.version, "lookback": model.n, "kind": model.kind,
+                          "skill": bool(model.use_model), "noise": model.noise,
+                          "noise_scale": model.noise_scale,
+                          "window_noise": bool(model.window_noise)}}
+
     # ---------------------------------------------------------------- snapshot
     def snapshot(self, asset: str, minutes: int = 360) -> dict:
         """What a freshly opened chart needs: recent candles, forecasts and model info."""
@@ -280,4 +364,17 @@ class LivePredictor:
                                                ("mean_fold_ic", "positive_folds", "ic_t")}}
                          for h, m in self.bundle.models.items()],
             "last_error": self.last_error,
+            "montecarlo": self._mc_info(),
         }
+
+    def _mc_info(self) -> dict:
+        cfg = self.settings.montecarlo
+        models = []
+        for label, m in self.path_models.items():
+            mcfg = cfg.models.get(label)
+            models.append({"step": label, "seconds": m.step * 60, "lookback": m.n,
+                           "kind": m.kind, "skill": bool(m.use_model), "version": m.version,
+                           "default_steps": mcfg.default_steps if mcfg else 60})
+        return {"available": bool(models), "models": models,
+                "default_paths": cfg.default_paths, "max_paths": cfg.max_paths,
+                "max_steps": cfg.max_steps}

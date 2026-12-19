@@ -5,6 +5,9 @@ Routes (bound to localhost by default):
 * ``GET /``                          the chart page (``static/chart.html``);
 * ``GET /static/<file>``             files under ``static/`` (no path traversal);
 * ``GET /api/snapshot?asset=BTC``    recent candles, forecasts and model info (JSON);
+* ``GET /api/montecarlo?asset=BTC&step=15m&paths=100&steps=32[&seed=1]``  simulated
+  price paths from the path model of that step size, with real candles on the same bars
+  (JSON; 503 if no such model is trained);
 * ``GET /api/stream``                Server-Sent Events: ``candle`` and ``forecast`` events
   as they happen, so the chart only appends; a comment every 15 s keeps it open.
 
@@ -71,7 +74,8 @@ class Broadcaster:
             return len(self._clients)
 
 
-def make_handler(snapshot: Any, broadcaster: Broadcaster, stop: threading.Event):
+def make_handler(snapshot: Any, broadcaster: Broadcaster, stop: threading.Event,
+                 montecarlo: Any = None):
     class Handler(BaseHTTPRequestHandler):
         server_version = "MeridianForecasts/1"
 
@@ -99,11 +103,32 @@ def make_handler(snapshot: Any, broadcaster: Broadcaster, stop: threading.Event)
                 except KeyError:
                     return self._send(404, b'{"error":"unknown asset"}', "application/json")
                 return self._send(200, json.dumps(data).encode(), "application/json")
+            if url.path == "/api/montecarlo":
+                return self._montecarlo(parse_qs(url.query))
             if url.path == "/api/health":
                 return self._send(200, b'{"ok":true}', "application/json")
             if url.path == "/api/stream":
                 return self._stream()
             self._send(404, b"not found", "text/plain")
+
+        def _montecarlo(self, q: dict) -> None:
+            def num(key: str) -> int | None:
+                v = q.get(key, [""])[0]
+                return int(v) if v.strip().lstrip("-").isdigit() else None
+            if montecarlo is None:
+                return self._send(503, b'{"error":"no path models"}', "application/json")
+            try:
+                data = montecarlo(q.get("asset", [""])[0].upper(),
+                                  q.get("step", [""])[0].strip() or None, num("paths"),
+                                  num("steps"), num("seed"))
+            except KeyError:
+                return self._send(404, b'{"error":"unknown asset"}', "application/json")
+            except (LookupError, ValueError) as exc:
+                code = 503 if isinstance(exc, LookupError) else 409
+                return self._send(code, json.dumps({"error": str(exc)}).encode(),
+                                  "application/json")
+            return self._send(200, json.dumps(data, separators=(",", ":")).encode(),
+                              "application/json")
 
         def _file(self, path: Path) -> None:
             root = STATIC.resolve()
@@ -142,10 +167,10 @@ def make_handler(snapshot: Any, broadcaster: Broadcaster, stop: threading.Event)
 
 class ForecastServer:
     def __init__(self, snapshot: Any, broadcaster: Broadcaster, host: str = "127.0.0.1",
-                 port: int = 8765):
+                 port: int = 8765, montecarlo: Any = None):
         self.stop = threading.Event()
         self.httpd = ThreadingHTTPServer((host, port), make_handler(snapshot, broadcaster,
-                                                                    self.stop))
+                                                                    self.stop, montecarlo))
         self.httpd.daemon_threads = True
         self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True,
                                        name="forecast-server")
